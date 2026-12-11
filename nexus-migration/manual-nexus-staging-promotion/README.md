@@ -39,7 +39,7 @@ For a multi-module project, leave `ARTIFACT_ID` blank. Setting it promotes only 
 | `VERSION` | — | Release version to promote (e.g. `1.0.0`). Required unless `NEXUS_TAG` is set |
 | `GROUP_ID_EXACT` | `true` | `true`: match `GROUP_ID` exactly; `false`: also match its sub-groups (e.g. `org.wso2.carbon.identity.*`) |
 | `CENTRAL_PUBLISHING_TYPE` | `USER_MANAGED` | `USER_MANAGED`: validate only, manual publish via portal; `AUTOMATIC`: auto-publish immediately |
-| `NEXUS_URL` | `https://maven3-upgrade.wso2.org/nexus` | Nexus base URL (no trailing slash) |
+| `NEXUS_URL` | `https://maven.wso2.org/nexus` | Nexus base URL (no trailing slash) |
 | `NEXUS_STAGING_REPO` | `staging` | Source repository in Nexus |
 | `NEXUS_RELEASES_REPO` | `releases` | Target repository in Nexus |
 

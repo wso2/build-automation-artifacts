@@ -20,7 +20,7 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
 ## Requirements
 
 - `bash` 4+, `curl`
-- Network access to the Nexus instance
+- Network access to the Nexus instance. `maven.wso2.org` is behind Cloudflare. The deployer scripts and promotion pipelines identify themselves with `User-Agent: wso2-nexus-deployer`, and `nexus3.sh` reports it when Cloudflare blocks a request
 
 ## Environment Variables
 
@@ -35,7 +35,7 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
 
 | Variable | Default | Description |
 |---|---|---|
-| `NEXUS_URL` | `https://maven3-upgrade.wso2.org/nexus/` | Nexus base URL |
+| `NEXUS_URL` | `https://maven.wso2.org/nexus/` | Nexus base URL |
 | `NEXUS_USER` | — | Nexus username (also read from `M2RELEASE_NEXUS_USER` or `MVNEXT_NEXUS_USER`) |
 | `NEXUS_PASSWORD` | — | Nexus password (also read from `M2RELEASE_NEXUS_PASSWORD` or `MVNEXT_NEXUS_PASSWORD`) |
 | `CLOSE_NEXUS_STAGE` | — | `true` → upload to `releases`; anything else → upload to `staging` |

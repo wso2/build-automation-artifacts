@@ -83,7 +83,7 @@ AUTOMATIC    : Upload + validate + auto-publish immediately.'''
         )
         string(
             name: 'NEXUS_URL',
-            defaultValue: 'https://maven3-upgrade.wso2.org/nexus',
+            defaultValue: 'https://maven.wso2.org/nexus',
             description: 'Nexus base URL (no trailing slash)',
             trim: true
         )
@@ -196,7 +196,8 @@ try:
 
     credentials = base64.b64encode(
         f"{os.environ['NEXUS_USER']}:{os.environ['NEXUS_PASSWORD']}".encode()).decode()
-    headers = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}'}
+    headers = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}',
+               'User-Agent': 'wso2-nexus-deployer'}
 
     query = {'repository': source_repo}
     if tag:
@@ -368,7 +369,7 @@ PYEOF
                             dir=".repository/$(printf '%s' "$g" | tr . /)/$n/$v"
                             mkdir -p "$dir"
                             echo "Downloading: $g:$n:$v -> $file"
-                            curl -s -f -L -u "$NEXUS_USER:$NEXUS_PASSWORD" -o "$dir/$file" "$url"
+                            curl -s -f -L -A wso2-nexus-deployer -u "$NEXUS_USER:$NEXUS_PASSWORD" -o "$dir/$file" "$url"
                         done < .promotion/assets.txt
                         echo "All artifacts downloaded:"
                         find .repository -type f | sort
@@ -416,7 +417,8 @@ try:
 
     credentials = base64.b64encode(
         f"{os.environ['NEXUS_USER']}:{os.environ['NEXUS_PASSWORD']}".encode()).decode()
-    headers = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}'}
+    headers = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}',
+               'User-Agent': 'wso2-nexus-deployer'}
 
     def move(criteria, label):
         params = {'repository': source_repo}

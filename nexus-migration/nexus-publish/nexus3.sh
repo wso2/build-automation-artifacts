@@ -80,7 +80,11 @@ fi
 # Get Nexus URL primarily from Jenkins environment variables
 # NEXUS_URL=${NEXUS_URL:-${M2RELEASE_NEXUS_URL:-${MVNEXT_NEXUS_URL:-}}}
 # Fallback to default URL if not provided
-NEXUS_URL=${NEXUS_URL:-"https://maven3-upgrade.wso2.org/nexus/"}
+NEXUS_URL=${NEXUS_URL:-"https://maven.wso2.org/nexus/"}
+
+# Sent on every Nexus request so the deployer is identified consistently
+# (maven.wso2.org is fronted by Cloudflare).
+NEXUS_USER_AGENT="wso2-nexus-deployer"
 
 # Get Nexus username primarily from Jenkins environment variables
 NEXUS_USER=${NEXUS_USER:-${M2RELEASE_NEXUS_USER:-${MVNEXT_NEXUS_USER:-}}}
@@ -378,7 +382,7 @@ upload_to_nexus() {
     # Build curl command with form parameters
     local curl_cmd="curl -s -o /tmp/nexus_response.txt -w \"%{http_code}\" -u \"$NEXUS_USER:$NEXUS_PASSWORD\""
     curl_cmd+=" -H \"Accept: application/json\""
-    curl_cmd+=" -H \"User-Agent: wso2-nexus-deployer\""
+    curl_cmd+=" -H \"User-Agent: ${NEXUS_USER_AGENT}\""
 
     # Add Maven coordinates
     curl_cmd+=" -F \"maven2.groupId=$group_id\""
@@ -538,7 +542,8 @@ ensure_nexus_tag() {
     local http_code
 
     http_code=$(curl -s -o /dev/null -w "%{http_code}" -u "$NEXUS_USER:$NEXUS_PASSWORD" \
-        -H "Accept: application/json" "${tags_url}/${tag}" || true)
+        -H "Accept: application/json" -H "User-Agent: ${NEXUS_USER_AGENT}" \
+        "${tags_url}/${tag}" || true)
     if [[ "$http_code" == "200" ]]; then
         log_info "Nexus tag '${tag}' already exists; reusing it."
         return 0
@@ -561,6 +566,7 @@ ensure_nexus_tag() {
     response_file=$(mktemp)
     http_code=$(curl -s -o "$response_file" -w "%{http_code}" -u "$NEXUS_USER:$NEXUS_PASSWORD" \
         -H "Accept: application/json" -H "Content-Type: application/json" \
+        -H "User-Agent: ${NEXUS_USER_AGENT}" \
         -X POST -d "$body" "$tags_url" || true)
     if [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]]; then
         log_info "Created Nexus tag '${tag}'."
@@ -570,12 +576,18 @@ ensure_nexus_tag() {
 
     # Another build may have created the same tag in the meantime.
     if [[ "$(curl -s -o /dev/null -w "%{http_code}" -u "$NEXUS_USER:$NEXUS_PASSWORD" \
-            -H "Accept: application/json" "${tags_url}/${tag}" || true)" == "200" ]]; then
+            -H "Accept: application/json" -H "User-Agent: ${NEXUS_USER_AGENT}" \
+            "${tags_url}/${tag}" || true)" == "200" ]]; then
         log_info "Nexus tag '${tag}' already exists; reusing it."
         rm -f "$response_file"
         return 0
     fi
 
+    if detect_cloudflare_block "$response_file"; then
+        log_warn "Could not create Nexus tag '${tag}' (HTTP ${http_code}): blocked by Cloudflare."
+        rm -f "$response_file"
+        return 1
+    fi
     log_warn "Could not create Nexus tag '${tag}' (HTTP ${http_code}): $(cat "$response_file" 2>/dev/null)"
     rm -f "$response_file"
     return 1

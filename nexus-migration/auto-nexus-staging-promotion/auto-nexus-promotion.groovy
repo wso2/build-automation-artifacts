@@ -44,7 +44,7 @@ pipeline {
     }
 
     environment {
-        NEXUS_URL            = 'https://maven3-upgrade.wso2.org/nexus'
+        NEXUS_URL            = 'https://maven.wso2.org/nexus'
         NEXUS_STAGING_REPO   = 'staging'
         NEXUS_RELEASES_REPO  = 'releases'
 
@@ -92,7 +92,8 @@ user        = os.environ['NEXUS_USER']
 password    = os.environ['NEXUS_PASSWORD']
 
 credentials = base64.b64encode(f'{user}:{password}'.encode()).decode()
-headers     = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}'}
+headers     = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}',
+               'User-Agent': 'wso2-nexus-deployer'}
 
 components         = []
 seen               = set()
@@ -192,7 +193,8 @@ user        = os.environ['NEXUS_USER']
 password    = os.environ['NEXUS_PASSWORD']
 
 credentials = base64.b64encode(f'{user}:{password}'.encode()).decode()
-headers     = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}'}
+headers     = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}',
+               'User-Agent': 'wso2-nexus-deployer'}
 
 all_urls           = []
 continuation_token = None
@@ -240,6 +242,7 @@ PYEOF
                                 def fileName = url.tokenize('/').last()
                                 sh """
                                     curl -s -f -L \\
+                                        -A wso2-nexus-deployer \\
                                         -u "\${NEXUS_USER}:\${NEXUS_PASSWORD}" \\
                                         -o "${localDir}/${fileName}" \\
                                         "${url}"
@@ -307,6 +310,7 @@ PYEOF
                                         -X POST \\
                                         -u "\${NEXUS_USER}:\${NEXUS_PASSWORD}" \\
                                         -H "Accept: application/json" \\
+                                        -A wso2-nexus-deployer \\
                                         "${moveUrl}"
                                 """
                             ).trim()
