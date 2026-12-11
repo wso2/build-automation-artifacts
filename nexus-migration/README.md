@@ -38,7 +38,7 @@ Nexus Staging → (download) → Jenkins Agent → (move) → Nexus Releases
 
 Two pipelines are available:
 
-- **Manual** ([`manual-nexus-staging-promotion/`](./manual-nexus-staging-promotion/README.md)) — parameterised pipeline; promotes a specific `GROUP_ID` + `VERSION` (and optional `ARTIFACT_ID`) on demand.
+- **Manual** ([`manual-nexus-staging-promotion/`](./manual-nexus-staging-promotion/README.md)) — parameterised pipeline; promotes the components carrying a release build's Nexus tag (`NEXUS_TAG`, printed by `nexus3.sh`), or a specific `GROUP_ID` + `VERSION` (and optional `ARTIFACT_ID`) after confirming the list, on demand.
 - **Automated** ([`auto-nexus-staging-promotion/`](./auto-nexus-staging-promotion/README.md)) — scheduled pipeline; discovers and promotes **all** components in the staging repository every 6 hours without user input.
 
 ### Nexus Instance Migration

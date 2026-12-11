@@ -80,7 +80,11 @@ fi
 # Get Nexus URL primarily from Jenkins environment variables
 # NEXUS_URL=${NEXUS_URL:-${M2RELEASE_NEXUS_URL:-${MVNEXT_NEXUS_URL:-}}}
 # Fallback to default URL if not provided
-NEXUS_URL=${NEXUS_URL:-"https://maven3-upgrade.wso2.org/nexus/"}
+NEXUS_URL=${NEXUS_URL:-"https://maven.wso2.org/nexus/"}
+
+# Sent on every Nexus request so the deployer is identified consistently
+# (maven.wso2.org is fronted by Cloudflare).
+NEXUS_USER_AGENT="wso2-nexus-deployer"
 
 # Get Nexus username primarily from Jenkins environment variables
 NEXUS_USER=${NEXUS_USER:-${M2RELEASE_NEXUS_USER:-${MVNEXT_NEXUS_USER:-}}}
@@ -378,7 +382,7 @@ upload_to_nexus() {
     # Build curl command with form parameters
     local curl_cmd="curl -s -o /tmp/nexus_response.txt -w \"%{http_code}\" -u \"$NEXUS_USER:$NEXUS_PASSWORD\""
     curl_cmd+=" -H \"Accept: application/json\""
-    curl_cmd+=" -H \"User-Agent: wso2-nexus-deployer\""
+    curl_cmd+=" -H \"User-Agent: ${NEXUS_USER_AGENT}\""
 
     # Add Maven coordinates
     curl_cmd+=" -F \"maven2.groupId=$group_id\""
@@ -459,7 +463,23 @@ upload_to_nexus() {
 
     log_info "Executing upload to Nexus repository..."
     local http_code
-    http_code=$(eval "$curl_cmd \"$upload_url\"")
+    local tag_field=""
+    if [[ -n "${NEXUS_RELEASE_TAG:-}" ]]; then
+        # The tag name is sanitised to [A-Za-z0-9._-], so it is safe inside eval.
+        tag_field=" -F \"maven2.tag=${NEXUS_RELEASE_TAG}\""
+    fi
+    http_code=$(eval "$curl_cmd$tag_field \"$upload_url\"")
+
+    # A tagging problem (for example, missing tag privileges) must never block a
+    # release: retry once without the tag and record the component as untagged.
+    if [[ -n "$tag_field" && "$http_code" -ge 400 && "$http_code" -lt 500 && "$http_code" != "401" ]]; then
+        log_warn "Upload with Nexus tag '${NEXUS_RELEASE_TAG}' was rejected (HTTP $http_code): $(cat /tmp/nexus_response.txt 2>/dev/null)"
+        log_warn "Retrying ${group_id}:${artifact_id}:${version} without the tag."
+        http_code=$(eval "$curl_cmd \"$upload_url\"")
+        if [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]]; then
+            UNTAGGED_COMPONENTS+=("${group_id}:${artifact_id}:${version}")
+        fi
+    fi
 
     if [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]]; then
         log_info "✅ ${group_id}:${artifact_id}:${version} published successfully (HTTP $http_code)."
@@ -476,6 +496,150 @@ upload_to_nexus() {
             rm -f /tmp/nexus_response.txt
         fi
         return 1
+    fi
+}
+
+# -------------------------------------------------------------------------------------
+# Release tagging (Nexus Pro)
+#
+# Every component uploaded by this build is associated with one Nexus tag, so the
+# promotion pipeline can later select exactly this release (staging/move?tag=...)
+# instead of matching on groupId + version, which other projects may share.
+#
+#   NEXUS_RELEASE_TAG - Tag name to use. Default: <groupId>-<version>-<BUILD_TAG>
+#   NEXUS_TAGGING     - Set to "false" to upload without a tag.
+#
+# Tagging is best effort: if the tag cannot be created or attached, components are
+# uploaded without it and a warning is logged.
+# -------------------------------------------------------------------------------------
+
+# Short, stable hex digest of a string, using whichever tool the agent has.
+short_digest() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(printf '%s' "$1" | sha256sum)
+    elif command -v shasum >/dev/null 2>&1; then
+        out=$(printf '%s' "$1" | shasum -a 256)
+    else
+        out=$(printf '%s' "$1" | cksum)
+    fi
+    out="${out%% *}"
+    printf '%s' "${out:0:16}"
+}
+
+# Make a string valid as a Nexus tag name: only letters, digits, '_', '-' and '.',
+# not starting with '_' or '.', and at most 256 characters.
+# A longer name keeps its first 239 characters, then '-' and a 16-character digest
+# of the full original name. Names that differ only near the end (for example in
+# the Jenkins build number at the end of BUILD_TAG) therefore still get different
+# tags, and the same name always maps to the same tag, so an explicit
+# NEXUS_RELEASE_TAG can still be reused.
+sanitize_tag_name() {
+    local name="${1//[^A-Za-z0-9._-]/-}"
+    while [[ "$name" == [._]* ]]; do
+        name="${name:1}"
+    done
+    if [[ "${#name}" -gt 256 ]]; then
+        name="${name:0:239}-$(short_digest "$1")"
+    fi
+    printf '%s' "$name"
+}
+
+# Escape a value for use inside a JSON string literal.
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/ }
+    s=${s//$'\r'/ }
+    s=${s//$'\t'/ }
+    printf '%s' "$s"
+}
+
+# Create the tag in Nexus unless it already exists.
+# Returns 0 when the tag is ready to use, 1 otherwise.
+ensure_nexus_tag() {
+    local tag="$1"
+    local tags_url="${NEXUS_URL}service/rest/v1/tags"
+    local http_code
+
+    http_code=$(curl -s -o /dev/null -w "%{http_code}" -u "$NEXUS_USER:$NEXUS_PASSWORD" \
+        -H "Accept: application/json" -H "User-Agent: ${NEXUS_USER_AGENT}" \
+        "${tags_url}/${tag}" || true)
+    if [[ "$http_code" == "200" ]]; then
+        log_info "Nexus tag '${tag}' already exists; reusing it."
+        return 0
+    fi
+
+    # Attributes record where the release came from; they are shown in the Nexus UI.
+    local attrs=()
+    attrs+=("\"groupId\": \"$(json_escape "$GROUP_ID")\"")
+    attrs+=("\"version\": \"$(json_escape "$MVN_RELEASE_VERSION")\"")
+    attrs+=("\"repository\": \"$(json_escape "$NEXUS_REPOSITORY")\"")
+    [[ -n "${JOB_NAME:-}" ]]     && attrs+=("\"jenkinsJob\": \"$(json_escape "$JOB_NAME")\"")
+    [[ -n "${BUILD_NUMBER:-}" ]] && attrs+=("\"jenkinsBuildNumber\": \"$(json_escape "$BUILD_NUMBER")\"")
+    [[ -n "${BUILD_URL:-}" ]]    && attrs+=("\"jenkinsBuildUrl\": \"$(json_escape "$BUILD_URL")\"")
+    [[ -n "${GIT_COMMIT:-}" ]]   && attrs+=("\"gitCommit\": \"$(json_escape "$GIT_COMMIT")\"")
+    local joined
+    joined=$(IFS=,; printf '%s' "${attrs[*]}")
+    local body="{\"name\": \"${tag}\", \"attributes\": {${joined}}}"
+
+    local response_file
+    response_file=$(mktemp)
+    http_code=$(curl -s -o "$response_file" -w "%{http_code}" -u "$NEXUS_USER:$NEXUS_PASSWORD" \
+        -H "Accept: application/json" -H "Content-Type: application/json" \
+        -H "User-Agent: ${NEXUS_USER_AGENT}" \
+        -X POST -d "$body" "$tags_url" || true)
+    if [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]]; then
+        log_info "Created Nexus tag '${tag}'."
+        rm -f "$response_file"
+        return 0
+    fi
+
+    # Another build may have created the same tag in the meantime.
+    if [[ "$(curl -s -o /dev/null -w "%{http_code}" -u "$NEXUS_USER:$NEXUS_PASSWORD" \
+            -H "Accept: application/json" -H "User-Agent: ${NEXUS_USER_AGENT}" \
+            "${tags_url}/${tag}" || true)" == "200" ]]; then
+        log_info "Nexus tag '${tag}' already exists; reusing it."
+        rm -f "$response_file"
+        return 0
+    fi
+
+    if detect_cloudflare_block "$response_file"; then
+        log_warn "Could not create Nexus tag '${tag}' (HTTP ${http_code}): blocked by Cloudflare."
+        rm -f "$response_file"
+        return 1
+    fi
+    log_warn "Could not create Nexus tag '${tag}' (HTTP ${http_code}): $(cat "$response_file" 2>/dev/null)"
+    rm -f "$response_file"
+    return 1
+}
+
+# Decide the release tag for this build and make sure it exists in Nexus.
+# Sets NEXUS_RELEASE_TAG, or clears it when tagging is disabled or unavailable.
+setup_release_tag() {
+    if [[ "${NEXUS_TAGGING:-true}" == "false" ]]; then
+        log_info "NEXUS_TAGGING=false — uploading without a Nexus release tag."
+        NEXUS_RELEASE_TAG=""
+        return 0
+    fi
+
+    local requested="${NEXUS_RELEASE_TAG:-}"
+    if [[ -z "$requested" ]]; then
+        local build_ref="${BUILD_TAG:-local-$(date -u +%Y%m%d%H%M%S)}"
+        requested="${GROUP_ID:-$ARTIFACT_ID}-${MVN_RELEASE_VERSION}-${build_ref}"
+    fi
+
+    NEXUS_RELEASE_TAG=$(sanitize_tag_name "$requested")
+    if [[ -z "$NEXUS_RELEASE_TAG" ]]; then
+        log_warn "Could not derive a valid Nexus tag name from '${requested}'. Uploading without a tag."
+        return 0
+    fi
+    log_info "Nexus release tag: ${NEXUS_RELEASE_TAG}"
+
+    if ! ensure_nexus_tag "$NEXUS_RELEASE_TAG"; then
+        log_warn "Uploading without a Nexus release tag. This release can only be promoted by group/artifact/version."
+        NEXUS_RELEASE_TAG=""
     fi
 }
 
@@ -520,8 +684,12 @@ if ! validate_all_components "$TEMP_ARTIFACTS"; then
     exit 1
 fi
 
+# Tag every component of this build so it can be promoted as one release
+setup_release_tag
+
 # Upload each unique Maven component (groupId:artifactId:version) separately
 UPLOAD_FAILED=0
+UNTAGGED_COMPONENTS=()
 while IFS='|' read -r gid aid ver; do
     log_info "-------------------------------------------------------------"
     log_info "Processing component: ${gid}:${aid}:${ver}"
@@ -531,6 +699,33 @@ while IFS='|' read -r gid aid ver; do
         UPLOAD_FAILED=1
     fi
 done < <(cut -d'|' -f1-3 "$TEMP_ARTIFACTS" | sort -u)
+
+if [[ -n "${NEXUS_RELEASE_TAG:-}" ]]; then
+    log_info "-------------------------------------------------------------"
+    if [[ "${#UNTAGGED_COMPONENTS[@]}" -gt 0 ]]; then
+        log_warn "These components were uploaded WITHOUT the Nexus tag '${NEXUS_RELEASE_TAG}':"
+        for component in "${UNTAGGED_COMPONENTS[@]}"; do
+            log_warn "  ${component}"
+        done
+        log_warn "Promoting with NEXUS_TAG leaves them in '${NEXUS_REPOSITORY}'. Tag them with"
+        log_warn "  POST ${NEXUS_URL}service/rest/v1/tags/associate/${NEXUS_RELEASE_TAG}?repository=${NEXUS_REPOSITORY}&group=<group>&name=<artifact>&version=<version>"
+        log_warn "or promote them by group/artifact/version."
+    fi
+    log_info "Nexus release tag: ${NEXUS_RELEASE_TAG}"
+    # Promoting with NEXUS_TAG moves whatever carries the tag without confirmation,
+    # so only suggest it when the tag covers the whole release.
+    if [[ "$NEXUS_REPOSITORY" == "staging" ]]; then
+        if [[ "$UPLOAD_FAILED" -ne 0 ]]; then
+            log_warn "Some components failed to upload, so the tag covers only the ones that succeeded."
+            log_warn "Do not promote this release with NEXUS_TAG until every component is in staging."
+        elif [[ "${#UNTAGGED_COMPONENTS[@]}" -gt 0 ]]; then
+            log_warn "The tag does not cover the untagged components listed above. Tag them before"
+            log_warn "promoting with NEXUS_TAG=${NEXUS_RELEASE_TAG}, or promote by group/artifact/version."
+        else
+            log_info "To promote this release, run the staging promotion pipeline with NEXUS_TAG=${NEXUS_RELEASE_TAG}"
+        fi
+    fi
+fi
 
 if [[ "$UPLOAD_FAILED" -ne 0 ]]; then
     log_error "One or more components failed to upload. See errors above."
