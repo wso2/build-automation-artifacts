@@ -15,7 +15,7 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
 5. **Validation** — verifies every discovered component has at least a `.pom` and a main artifact (`.jar` or `.war`) before any upload is attempted.
 6. **Release tag** — creates one Nexus tag for this build (see [Release Tags](#release-tags)), unless it already exists.
 7. **Upload** — POSTs each unique `groupId:artifactId:version` component as a multipart form to the Nexus 3 Components REST API (`/service/rest/v1/components?repository=<repo>`), with the release tag attached (`maven2.tag`). Detects and surfaces Cloudflare security blocks if encountered.
-8. **Summary** — prints the release tag. For staging uploads it also prints the `NEXUS_TAG` value to use with the [promotion pipeline](../manual-nexus-staging-promotion/README.md).
+8. **Summary** — prints the release tag. For staging uploads it also prints the `NEXUS_TAG` value to use with the [promotion pipeline](../manual-nexus-staging-promotion/README.md), but only when every component was uploaded with the tag.
 
 ## Requirements
 
@@ -47,11 +47,13 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
 
 ## Release Tags
 
-The Nexus `staging` repository is shared by every project, and different projects can release the same group ID and version (for example, connectors under `org.wso2.carbon.connector`). On its own, group ID plus version cannot tell one release build from another. To fix that, the script attaches a [Nexus tag](https://help.sonatype.com/en/tagging.html) to every component it uploads. The promotion pipeline can then move exactly one release build with `NEXUS_TAG`.
+The Nexus `staging` repository is shared by every project, and different projects can release the same group ID and version (for example, connectors under `org.wso2.carbon.connector`). On its own, group ID plus version cannot tell one release build from another. To fix that, the script attaches a [Nexus tag](https://help.sonatype.com/en/tagging.html) to every component it uploads. With `NEXUS_TAG`, the promotion pipeline then moves the staged components carrying that tag, which is normally everything one release build uploaded.
 
 - **Name** — `<groupId>-<version>-<BUILD_TAG>` by default, where Jenkins sets `BUILD_TAG` to `jenkins-<job>-<build number>`. For example: `org.wso2.carbon.identity.saml.common-999.0.15-jenkins-identity-saml-common-42`. Outside Jenkins, a UTC timestamp replaces `BUILD_TAG`. Set `NEXUS_RELEASE_TAG` to use your own name.
 - **Attributes** — the tag records `groupId`, `version`, `repository` and, when Jenkins sets them, `jenkinsJob`, `jenkinsBuildNumber`, `jenkinsBuildUrl` and `gitCommit`. These are shown in the Nexus UI under **Browse → Tags**.
 - **Log** — the tag name is printed at the start of the upload and again at the end (`Nexus release tag: ...`).
+- **Promotion hint** — the `To promote this release, run the staging promotion pipeline with NEXUS_TAG=...` line appears only when every component was uploaded with the tag. If a component failed to upload or was uploaded untagged, the script warns instead, because promoting by tag would leave that component behind without any confirmation step.
+- **Reuse** — a custom `NEXUS_RELEASE_TAG` that already exists is reused, so two builds given the same custom name share one tag, and promoting by it moves both. The default name includes the build number, so it is never reused.
 
 Tagging never blocks a release:
 

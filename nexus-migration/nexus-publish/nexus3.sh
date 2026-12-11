@@ -690,8 +690,18 @@ if [[ -n "${NEXUS_RELEASE_TAG:-}" ]]; then
         log_warn "or promote them by group/artifact/version."
     fi
     log_info "Nexus release tag: ${NEXUS_RELEASE_TAG}"
+    # Promoting with NEXUS_TAG moves whatever carries the tag without confirmation,
+    # so only suggest it when the tag covers the whole release.
     if [[ "$NEXUS_REPOSITORY" == "staging" ]]; then
-        log_info "To promote exactly this release, run the staging promotion pipeline with NEXUS_TAG=${NEXUS_RELEASE_TAG}"
+        if [[ "$UPLOAD_FAILED" -ne 0 ]]; then
+            log_warn "Some components failed to upload, so the tag covers only the ones that succeeded."
+            log_warn "Do not promote this release with NEXUS_TAG until every component is in staging."
+        elif [[ "${#UNTAGGED_COMPONENTS[@]}" -gt 0 ]]; then
+            log_warn "The tag does not cover the untagged components listed above. Tag them before"
+            log_warn "promoting with NEXUS_TAG=${NEXUS_RELEASE_TAG}, or promote by group/artifact/version."
+        else
+            log_info "To promote this release, run the staging promotion pipeline with NEXUS_TAG=${NEXUS_RELEASE_TAG}"
+        fi
     fi
 fi
 

@@ -21,13 +21,14 @@
 //
 // Workflow:
 //   1. Find the components to promote in Nexus staging, either
-//        - by release tag (NEXUS_TAG): exactly the components one release build
-//          uploaded (nexus3.sh tags every component it uploads), or
+//        - by release tag (NEXUS_TAG): the staged components carrying the tag
+//          nexus3.sh attached to one release build's uploads, or
 //        - by GROUP_ID + VERSION (+ optional ARTIFACT_ID).
 //   2. When selecting by group and version, list the components and wait for
 //      confirmation: other projects may share the same group and version.
 //   3. Download their artifacts from staging (Maven repo layout).
-//   4. Move them from staging → releases (by tag, or one component at a time).
+//   4. Move exactly those components from staging → releases, one at a time;
+//      if a move fails, the ones already moved go back to staging.
 //   5. Publish to Maven Central via maven-central.sh.
 //
 // Required Jenkins credentials:
@@ -45,8 +46,9 @@ pipeline {
             name: 'NEXUS_TAG',
             defaultValue: '',
             description: '''Nexus tag of the release build to promote. nexus3.sh prints it at the end of the release
-build log ("Nexus release tag: ..."). When set, exactly the components carrying this tag are promoted
-and GROUP_ID, ARTIFACT_ID, VERSION and GROUP_ID_EXACT are ignored.
+build log ("Nexus release tag: ..."). When set, the staged components carrying this tag are promoted
+and GROUP_ID, ARTIFACT_ID, VERSION and GROUP_ID_EXACT are ignored. Check that build log first: it
+warns about components that failed to upload or could not be tagged, which the tag does not cover.
 Leave blank to select by GROUP_ID and VERSION instead.''',
             trim: true
         )
@@ -212,20 +214,26 @@ try:
         if name:
             query['name'] = name
 
-    found = []
-    token = None
-    while True:
-        params = dict(query)
-        if token:
-            params['continuationToken'] = token
-        url = f'{nexus_base}/service/rest/v1/search?' + urllib.parse.urlencode(params)
-        print(f'[DEBUG] GET {url}', file=sys.stderr)
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as resp:
-            data = json.load(resp)
-        found.extend(data.get('items', []))
-        token = data.get('continuationToken')
-        if not token:
-            break
+    def search(criteria):
+        items = []
+        token = None
+        while True:
+            params = dict(criteria)
+            if token:
+                params['continuationToken'] = token
+            url = f'{nexus_base}/service/rest/v1/search?' + urllib.parse.urlencode(params)
+            print(f'[DEBUG] GET {url}', file=sys.stderr)
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as resp:
+                data = json.load(resp)
+            items.extend(data.get('items', []))
+            token = data.get('continuationToken')
+            if not token:
+                return items
+
+    def key(c):
+        return (c.get('group'), c.get('name'), c.get('version'))
+
+    found = search(query)
 
     # Keep only components that match the parameters exactly. Nexus search can
     # match more than that (the keyword search looks at other fields too).
@@ -287,12 +295,22 @@ try:
         if len(tags) > 1:
             print('')
             print(f'⚠️  These components come from {len(tags)} different release builds: {", ".join(tags)}')
-            print('    Another project may share this group and version. Check the list before confirming,')
-            print('    or re-run with NEXUS_TAG=<tag> to promote one release build only.')
+            print('    Another project may share this group and version. Check the list before confirming.')
+            print('    NEXUS_TAG=<tag> selects every staged component carrying that tag, not only those listed here.')
         elif len(tags) == 1 and not untagged:
+            # NEXUS_TAG selects by tag membership, which can be wider than this
+            # run's filters (ARTIFACT_ID, exact group). Say which it is.
+            members = {key(c) for c in search({'repository': source_repo, 'tag': tags[0]})}
+            listed  = {key(c) for c in selected}
             print('')
-            print(f'ℹ️  All components carry the tag {tags[0]}. Re-running with NEXUS_TAG={tags[0]}')
-            print('    selects exactly this release build without confirmation.')
+            if members == listed:
+                print(f'ℹ️  These are exactly the components tagged {tags[0]} in {source_repo}.')
+                print(f'    NEXUS_TAG={tags[0]} selects the same components without confirmation.')
+            else:
+                extra = len(members - listed)
+                print(f'⚠️  NEXUS_TAG={tags[0]} would select {len(members)} component(s) in {source_repo}, '
+                      f'{extra} of them not listed here.')
+                print('    Promote by that tag only if those components should be promoted too.')
         if untagged:
             print('')
             print(f'ℹ️  {len(untagged)} component(s) have no release tag (uploaded before tagging was enabled,')
@@ -329,7 +347,8 @@ PYEOF
 
         // ----------------------------------------------------------------
         // 3. Confirm the selection when it was made by group and version.
-        //    A tag identifies one release build, so it needs no confirmation.
+        //    In tag mode the tag (attached by one release build's nexus3.sh)
+        //    picks the components, so no confirmation is needed.
         // ----------------------------------------------------------------
         stage('Confirm Promotion') {
             when { expression { !params.NEXUS_TAG?.trim() } }
@@ -382,11 +401,12 @@ PYEOF
         // 5. Move from staging → releases in Nexus
         //    Done AFTER download so artifacts are already local.
         //
-        //    With NEXUS_TAG: one move call for the tag, which moves exactly
-        //    that release build's components.
-        //    Otherwise: one move call per selected component
-        //    (group + name + version), so only the components listed above
-        //    move, never others that share the group and version.
+        //    One move call per component recorded in step 2
+        //    (group + name + version, plus the tag in tag mode), so only the
+        //    components listed and downloaded above move, never others that
+        //    share the group and version or gained the tag later.
+        //    If a move fails, the components already moved are moved back to
+        //    staging so the release is never left split between repositories.
         // ----------------------------------------------------------------
         stage('Move Staging → Releases') {
             steps {
@@ -406,7 +426,7 @@ PYEOF
                         ]) {
                             sh '''
                                 python3 - <<'PYEOF'
-import base64, json, os, sys, traceback
+import base64, os, sys, traceback
 import urllib.error, urllib.parse, urllib.request
 
 try:
@@ -420,10 +440,10 @@ try:
     headers = {'Accept': 'application/json', 'Authorization': f'Basic {credentials}',
                'User-Agent': 'wso2-nexus-deployer'}
 
-    def move(criteria, label):
-        params = {'repository': source_repo}
+    def move(src, dst, criteria, label):
+        params = {'repository': src}
         params.update(criteria)
-        url = (f'{nexus_base}/service/rest/v1/staging/move/{urllib.parse.quote(target_repo)}?'
+        url = (f'{nexus_base}/service/rest/v1/staging/move/{urllib.parse.quote(dst)}?'
                + urllib.parse.urlencode(params))
         req = urllib.request.Request(url, method='POST', headers=headers)
         try:
@@ -433,39 +453,61 @@ try:
             status, body = e.code, e.read().decode('utf-8', 'replace')
         ok = 200 <= status < 300
         print(f"  {'✅' if ok else '❌'} {label}: HTTP {status} {body.strip()[:1000]}")
-        return ok, body
+        return ok
 
+    # The components recorded (and downloaded) by 'Find Components in Staging'.
     components = []
     with open('.promotion/components.txt') as f:
         for line in f:
             line = line.rstrip('\\n')
             if line:
-                components.append(line.split('|'))
+                components.append(line.split('|')[:3])
 
-    failed = 0
-    if tag:
-        print(f"📦 Moving all components tagged '{tag}' from '{source_repo}' to '{target_repo}'")
-        ok, body = move({'tag': tag}, f'tag {tag}')
-        if not ok:
-            failed = 1
-        else:
-            try:
-                moved = (json.loads(body).get('data') or {}).get('componentsMoved')
-            except ValueError:
-                moved = None
-            if isinstance(moved, list) and len(moved) != len(components):
-                print(f'  ⚠️  Nexus moved {len(moved)} component(s); {len(components)} were found earlier.')
+    # Move exactly the recorded components, one at a time. In tag mode the tag
+    # is an extra filter: a component that gained the tag after discovery is
+    # never moved, and one that lost it fails the move.
+    print(f"📦 Moving {len(components)} component(s) from '{source_repo}' to '{target_repo}'"
+          + (f" (tag {tag})" if tag else ''))
+    moved = []
+    failed = None
+    for g, n, v in components:
+        criteria = {'group': g, 'name': n, 'version': v}
+        if tag:
+            criteria['tag'] = tag
+        if not move(source_repo, target_repo, criteria, f'{g}:{n}:{v}'):
+            failed = f'{g}:{n}:{v}'
+            break
+        moved.append((g, n, v))
+
+    if failed is None:
+        print(f"✅ All {len(moved)} selected component(s) moved from '{source_repo}' to '{target_repo}'.")
     else:
-        print(f"📦 Moving {len(components)} component(s) from '{source_repo}' to '{target_repo}'")
-        for g, n, v, _tags in components:
-            ok, _ = move({'group': g, 'name': n, 'version': v}, f'{g}:{n}:{v}')
-            if not ok:
-                failed += 1
-
-    if failed:
-        print(f'❌ {failed} staging move operation(s) failed. See ❌ lines above.')
+        # A partial move would split the release: Maven Central publishing is
+        # skipped, and a re-run (which searches staging) could not find the
+        # components already moved. Put them back so a re-run starts clean.
+        print('')
+        if moved:
+            print(f"❌ Moving {failed} failed. Moving the {len(moved)} component(s) already moved "
+                  f"back to '{source_repo}'...")
+        else:
+            print(f'❌ Moving {failed} failed.')
+        stuck = []
+        for g, n, v in reversed(moved):
+            if not move(target_repo, source_repo, {'group': g, 'name': n, 'version': v},
+                        f'{g}:{n}:{v} back to {source_repo}'):
+                stuck.append(f'{g}:{n}:{v}')
+        print('')
+        if stuck:
+            print(f"❌ These components are still in '{target_repo}' and were NOT published to Maven Central:")
+            for s in stuck:
+                print(f'    • {s}')
+            print(f"   Move them back to '{source_repo}' before re-running this pipeline:")
+            print(f'   POST {nexus_base}/service/rest/v1/staging/move/{source_repo}'
+                  f'?repository={target_repo}&group=<group>&name=<artifact>&version=<version>')
+        else:
+            print(f"Nothing was promoted: every selected component is back in '{source_repo}'. "
+                  'Fix the cause above and re-run.')
         sys.exit(1)
-    print(f"✅ All selected components moved from '{source_repo}' to '{target_repo}'.")
 
 except Exception:
     traceback.print_exc(file=sys.stderr)
@@ -481,7 +523,8 @@ PYEOF
         // ----------------------------------------------------------------
         // 6. Publish to Maven Central via managed script
         //    One invocation of maven-central.sh per group + version selected
-        //    above. Each invocation:
+        //    above, except sub-groups already bundled with their parent group
+        //    at the same version (so nothing is published twice). Each invocation:
         //      - sets M2RELEASE_GROUP_ID to the real (sub-)group
         //        (e.g. org.wso2.carbon.identity.saml.common) so find_artifacts
         //        scans the correct .repository sub-directory
@@ -508,38 +551,54 @@ PYEOF
                         )
                     ]) {
                         script {
+                            // maven-central.sh appends each group it skips (namespace not
+                            // registered on Maven Central) to this file.
+                            def skippedFile = "${env.WORKSPACE}/.central-skipped-groups"
+
+                            // One maven-central.sh run per line of targets.txt (group|version).
+                            // maven-central.sh bundles everything under .repository/<group path>
+                            // at that version, sub-groups included. A sub-group whose parent
+                            // group was already published at the same version is therefore
+                            // skipped: it went out in the parent's bundle. If the parent was
+                            // skipped (namespace not registered), the sub-group runs on its own.
+                            // ARTIFACT_ID is only a deployment-name label (last group segment);
+                            // artifact IDs are discovered from the .pom files.
+                            withEnv(["CENTRAL_SKIPPED_GROUPS_FILE=${skippedFile}"]) {
+                                sh '''
+                                    set +x
+                                    set -eu
+                                    rm -f "$CENTRAL_SKIPPED_GROUPS_FILE"
+                                    touch "$CENTRAL_SKIPPED_GROUPS_FILE"
+                                    published=""
+                                    while IFS='|' read -r grp ver; do
+                                        [ -n "$grp" ] || continue
+                                        covered=""
+                                        for p in $published; do
+                                            if [ "${p#*|}" = "$ver" ]; then
+                                                case "$grp" in "${p%|*}".*) covered="${p%|*}"; break ;; esac
+                                            fi
+                                        done
+                                        if [ -n "$covered" ]; then
+                                            echo "Skipping $grp:$ver: already published in the $covered:$ver bundle."
+                                            continue
+                                        fi
+                                        echo "Publishing $grp:$ver to Maven Central..."
+                                        M2RELEASE_GROUP_ID="$grp" MVN_RELEASE_VERSION="$ver" ARTIFACT_ID="${grp##*.}" bash "$MAVEN_CENTRAL_SCRIPT" < /dev/null
+                                        if ! grep -qxF "$grp" "$CENTRAL_SKIPPED_GROUPS_FILE"; then
+                                            published="$published $grp|$ver"
+                                        fi
+                                    done < .promotion/targets.txt
+                                '''
+                            }
+
                             // Each line: group|version
                             def targets = readFile('.promotion/targets.txt').split('\n')
                                 .collect { it.trim() }
                                 .findAll { it }
-
-                            // maven-central.sh appends each group it skips (namespace not
-                            // registered on Maven Central) to this file.
-                            def skippedFile = '.central-skipped-groups'
-                            sh "rm -f '${skippedFile}'"
-
-                            targets.each { target ->
-                                def parts = target.tokenize('|')
-                                def grp   = parts[0]
-                                def ver   = parts[1]
-                                // Use the last segment as a non-empty ARTIFACT_ID label
-                                // (maven-central.sh only uses it for the deployment name;
-                                // actual artifact IDs are always discovered from the .pom files)
-                                def artLabel = grp.tokenize('.').last()
-                                echo "🚀 Publishing ${grp}:${ver} to Maven Central..."
-                                withEnv([
-                                    "M2RELEASE_GROUP_ID=${grp}",
-                                    "MVN_RELEASE_VERSION=${ver}",
-                                    "ARTIFACT_ID=${artLabel}",
-                                    "CENTRAL_SKIPPED_GROUPS_FILE=${env.WORKSPACE}/${skippedFile}"
-                                ]) {
-                                    sh 'bash "$MAVEN_CENTRAL_SCRIPT"'
-                                }
-                            }
-
-                            def skippedGroups = fileExists(skippedFile)
-                                ? readFile(skippedFile).split('\n').collect { it.trim() }.findAll { it }.unique()
-                                : []
+                            def skippedGroups = readFile(skippedFile).split('\n')
+                                .collect { it.trim() }
+                                .findAll { it }
+                                .unique()
                             sh "rm -f '${skippedFile}'"
                             env.CENTRAL_SKIPPED_GROUPS = skippedGroups.join(',')
                             env.PUBLISH_TARGETS = targets.collect { it.replace('|', ':') }.join(',')
