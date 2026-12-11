@@ -10,20 +10,34 @@ Nexus Staging  ──(download)──▶  Jenkins Agent  ──(move)──▶  
                                       └──(maven-central.sh)──▶  Maven Central or Central Publisher Portal
 ```
 
-1. **Validate Parameters** — ensures `GROUP_ID` and `VERSION` are provided (`ARTIFACT_ID` is optional; omit it to promote all artifacts under the group and version).
-2. **Download Artifacts from Nexus** — searches the Nexus staging repository using the asset search API and downloads all artifacts (excluding hash files) into Maven local repository layout at `.repository/<group/path>/<artifactId>/<version>/`. Hash files are intentionally skipped as `maven-central.sh` regenerates them.
-3. **Move Staging → Releases** — calls the Nexus staging move API (`/service/rest/v1/staging/move/<releases-repo>`) to promote the artifacts from staging to the releases repository. This is done **after** downloading so artifacts are safely local first.
-4. **Publish to Maven Central** — runs `maven-central.sh` (provided as a Jenkins managed config file) to bundle, sign, upload, and validate the artifacts on Maven Central. Groups not under a [registered namespace](../maven-central-publish/README.md#registered-namespaces) are skipped by the script (they stay in Nexus releases) without failing the pipeline.
-5. **Cleanup** — removes the downloaded `.repository` directory from the workspace regardless of outcome.
+1. **Validate Parameters** — requires either `NEXUS_TAG`, or `GROUP_ID` and `VERSION` (`ARTIFACT_ID` is optional; omit it to promote all artifacts under the group and version). See [Choosing What to Promote](#choosing-what-to-promote).
+2. **Find Components in Staging** — searches the Nexus staging repository with the component search API (`/service/rest/v1/search`), by tag or by group and version. Only components that match the parameters exactly are kept. The keyword search used with `GROUP_ID_EXACT=false` is narrowed to `GROUP_ID` and its sub-groups. It then lists every selected component with its release tags, and warns when they come from more than one release build or have no tag.
+3. **Confirm Promotion** — only when selecting by group and version: the pipeline pauses (up to 30 minutes) until someone reviews the list and clicks **Promote**. Selecting by `NEXUS_TAG` skips this step.
+4. **Download Artifacts from Nexus** — downloads the selected components' artifacts (excluding hash files) into Maven local repository layout at `.repository/<group/path>/<artifactId>/<version>/`. Hash files are intentionally skipped as `maven-central.sh` regenerates them.
+5. **Move Staging → Releases** — calls the Nexus staging move API (`/service/rest/v1/staging/move/<releases-repo>`). It makes one call for the tag when using `NEXUS_TAG`, otherwise one call per selected component (`group` + `name` + `version`), so components that merely share the group and version are never moved. This is done **after** downloading so artifacts are safely local first.
+6. **Publish to Maven Central** — runs `maven-central.sh` (provided as a Jenkins managed config file) once per selected group and version to bundle, sign, upload, and validate the artifacts on Maven Central. Groups not under a [registered namespace](../maven-central-publish/README.md#registered-namespaces) are skipped by the script (they stay in Nexus releases) without failing the pipeline.
+7. **Cleanup** — removes the downloaded `.repository` directory and the `.promotion` selection files from the workspace regardless of outcome.
+
+## Choosing What to Promote
+
+Every project shares the Nexus `staging` repository, and different projects can stage the same group ID and version, for example connectors under `org.wso2.carbon.connector`. So group ID plus version does not always identify a single release.
+
+| Selection | When to use | What moves |
+|---|---|---|
+| `NEXUS_TAG=<tag>` (recommended) | The release was uploaded by a `nexus3.sh` that tags uploads. The tag is printed at the end of the release build log: `Nexus release tag: ...` | Exactly the components that release build uploaded. No confirmation needed |
+| `GROUP_ID` + `VERSION` (+ `ARTIFACT_ID`) | Artifacts staged before tagging was enabled, or when the tag is unknown | The listed components, after you confirm. The list shows each component's tags, so components from another release build stand out |
+
+For a multi-module project, leave `ARTIFACT_ID` blank. Setting it promotes only that one artifact, for example only the parent POM.
 
 ## Parameters
 
 | Parameter | Default | Description |
 |---|---|---|
-| `GROUP_ID` | — | Maven group ID of the artifact (e.g. `com.wso2.test`) |
+| `NEXUS_TAG` | — | Release tag printed by `nexus3.sh` in the release build log. When set, exactly the components with this tag are promoted, and `GROUP_ID`, `ARTIFACT_ID`, `VERSION` and `GROUP_ID_EXACT` are ignored |
+| `GROUP_ID` | — | Maven group ID of the artifact (e.g. `com.wso2.test`). Required unless `NEXUS_TAG` is set |
 | `ARTIFACT_ID` | — | Maven artifact ID (e.g. `mytest`). Leave blank to promote **all** artifacts under `GROUP_ID` + `VERSION` |
-| `VERSION` | — | Release version to promote (e.g. `1.0.0`) |
-| `GROUP_ID_EXACT` | `true` | `true`: match `GROUP_ID` exactly; `false`: use as a prefix to include sub-groups (e.g. `org.wso2.carbon.identity.*`) |
+| `VERSION` | — | Release version to promote (e.g. `1.0.0`). Required unless `NEXUS_TAG` is set |
+| `GROUP_ID_EXACT` | `true` | `true`: match `GROUP_ID` exactly; `false`: also match its sub-groups (e.g. `org.wso2.carbon.identity.*`) |
 | `CENTRAL_PUBLISHING_TYPE` | `USER_MANAGED` | `USER_MANAGED`: validate only, manual publish via portal; `AUTOMATIC`: auto-publish immediately |
 | `NEXUS_URL` | `https://maven3-upgrade.wso2.org/nexus` | Nexus base URL (no trailing slash) |
 | `NEXUS_STAGING_REPO` | `staging` | Source repository in Nexus |
@@ -57,8 +71,8 @@ Runs on a Jenkins agent with label `TEST_PRODUCT_FOCAL_ECS`. Update this label t
 |---|---|
 | `IS_M2RELEASEBUILD` | `true` |
 | `CLOSE_NEXUS_STAGE` | `true` |
-| `MVN_RELEASE_VERSION` | `params.VERSION` |
-| `M2RELEASE_GROUP_ID` | `params.GROUP_ID` (overridden per actual sub-group during publish) |
+| `MVN_RELEASE_VERSION` | Version of the selected group being published (set per run) |
+| `M2RELEASE_GROUP_ID` | Actual group of the selected components (set per run, one run per group and version) |
 | `ARTIFACT_ID` | `params.ARTIFACT_ID` |
 | `CENTRAL_PUBLISHING_TYPE` | `params.CENTRAL_PUBLISHING_TYPE` |
 | `CENTRAL_SKIPPED_GROUPS_FILE` | `$WORKSPACE/.central-skipped-groups` (the script records groups skipped for not having a registered namespace; used for the summary) |
@@ -69,5 +83,6 @@ Runs on a Jenkins agent with label `TEST_PRODUCT_FOCAL_ECS`. Update this label t
 |---|---|---|
 | **Success** | Prints a reminder to visit [central.sonatype.com/publishing/deployments](https://central.sonatype.com/publishing/deployments) to publish or drop | Confirms artifacts were published |
 | **Success, some groups skipped** | Lists the groups waiting on the Portal and, separately, the groups not published because their namespace is not registered | Lists the published groups and, separately, the skipped groups |
+| **Aborted** (e.g. **Promote** not clicked) | Logs that nothing was moved if it stopped before the move | Same |
 | **Failure** | Logs a failure message | Logs a failure message |
-| **Always** | Removes `.repository` directory from workspace | Same |
+| **Always** | Removes `.repository` and `.promotion` directories from workspace | Same |

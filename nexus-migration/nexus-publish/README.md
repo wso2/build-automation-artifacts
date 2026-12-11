@@ -13,7 +13,9 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
    - `.repository/<group/path>/` — Maven local repository layout
 4. **Artifact collection** — recursively collects all files, deriving Maven coordinates from `.pom` filenames (repository layout) or by parsing `pom.xml` files (project layout). Outputs one pipe-separated line per file: `groupId|artifactId|version|type|filepath`.
 5. **Validation** — verifies every discovered component has at least a `.pom` and a main artifact (`.jar` or `.war`) before any upload is attempted.
-6. **Upload** — POSTs each unique `groupId:artifactId:version` component as a multipart form to the Nexus 3 Components REST API (`/service/rest/v1/components?repository=<repo>`). Detects and surfaces Cloudflare security blocks if encountered.
+6. **Release tag** — creates one Nexus tag for this build (see [Release Tags](#release-tags)), unless it already exists.
+7. **Upload** — POSTs each unique `groupId:artifactId:version` component as a multipart form to the Nexus 3 Components REST API (`/service/rest/v1/components?repository=<repo>`), with the release tag attached (`maven2.tag`). Detects and surfaces Cloudflare security blocks if encountered.
+8. **Summary** — prints the release tag. For staging uploads it also prints the `NEXUS_TAG` value to use with the [promotion pipeline](../manual-nexus-staging-promotion/README.md).
 
 ## Requirements
 
@@ -40,6 +42,23 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
 | `NEXUS_API_PATH` | `service/rest/v1/components?repository=` | REST API path |
 | `M2RELEASE_GROUP_ID` | — | Maven group ID of the project |
 | `ARTIFACT_ID` / `M2RELEASE_ARTIFACT_ID` | — | Maven artifact ID (falls back to parsing `pom.xml`) |
+| `NEXUS_RELEASE_TAG` | `<groupId>-<version>-<BUILD_TAG>` | Name of the Nexus tag attached to every uploaded component. Characters other than letters, digits, `_`, `-` and `.` are replaced with `-` |
+| `NEXUS_TAGGING` | `true` | Set to `false` to upload without a release tag |
+
+## Release Tags
+
+The Nexus `staging` repository is shared by every project, and different projects can release the same group ID and version (for example, connectors under `org.wso2.carbon.connector`). On its own, group ID plus version cannot tell one release build from another. To fix that, the script attaches a [Nexus tag](https://help.sonatype.com/en/tagging.html) to every component it uploads. The promotion pipeline can then move exactly one release build with `NEXUS_TAG`.
+
+- **Name** — `<groupId>-<version>-<BUILD_TAG>` by default, where Jenkins sets `BUILD_TAG` to `jenkins-<job>-<build number>`. For example: `org.wso2.carbon.identity.saml.common-999.0.15-jenkins-identity-saml-common-42`. Outside Jenkins, a UTC timestamp replaces `BUILD_TAG`. Set `NEXUS_RELEASE_TAG` to use your own name.
+- **Attributes** — the tag records `groupId`, `version`, `repository` and, when Jenkins sets them, `jenkinsJob`, `jenkinsBuildNumber`, `jenkinsBuildUrl` and `gitCommit`. These are shown in the Nexus UI under **Browse → Tags**.
+- **Log** — the tag name is printed at the start of the upload and again at the end (`Nexus release tag: ...`).
+
+Tagging never blocks a release:
+
+- If the tag cannot be created, for example because the Nexus user lacks tag privileges, the script warns and uploads without a tag.
+- If Nexus rejects an upload because of the tag, the script retries that component without it. At the end it lists the untagged components and shows the `tags/associate` call that tags them afterwards.
+
+Tags are a Nexus Pro feature, like the staging API the promotion pipelines use. The Nexus user also needs privileges to read and create tags and to associate them with components (`nx-tags-*`).
 
 ## Artifact Discovery Locations
 
@@ -112,7 +131,7 @@ Create the following credential in **Manage Jenkins → Credentials**:
 
 | ID | Type | Description |
 |---|---|---|
-| `nexus-deployer-credentials` | Username/Password | Nexus user with write access to the target repository |
+| `nexus-deployer-credentials` | Username/Password | Nexus user with write access to the target repository and tag privileges (see [Release Tags](#release-tags)) |
 
 ### 5. Bulk Job Update
 

@@ -75,8 +75,8 @@ Runs on a Jenkins agent with label `TEST_PRODUCT_FOCAL_ECS`. Update this label i
 | Feature | Manual (`nexus-promotion.groovy`) | Automated (`auto-nexus-promotion.groovy`) |
 |---|---|---|
 | Trigger | User-initiated (Jenkins build with parameters) | Scheduled cron (every 6 hours) |
-| Scope | Single `GROUP_ID` + `VERSION` (+ optional `ARTIFACT_ID`) | **All** components in the staging repo |
-| Input parameters | `GROUP_ID`, `ARTIFACT_ID`, `VERSION`, `GROUP_ID_EXACT`, `CENTRAL_PUBLISHING_TYPE` | None — fully automated discovery |
+| Scope | One release build (`NEXUS_TAG`), or `GROUP_ID` + `VERSION` (+ optional `ARTIFACT_ID`) after confirmation | **All** components in the staging repo |
+| Input parameters | `NEXUS_TAG`, `GROUP_ID`, `ARTIFACT_ID`, `VERSION`, `GROUP_ID_EXACT`, `CENTRAL_PUBLISHING_TYPE` | None — fully automated discovery |
 | Publishing type | Configurable (`USER_MANAGED` or `AUTOMATIC`) | Always `USER_MANAGED` |
 
 ## Post-Build Behaviour
