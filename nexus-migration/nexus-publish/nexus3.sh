@@ -513,14 +513,36 @@ upload_to_nexus() {
 # uploaded without it and a warning is logged.
 # -------------------------------------------------------------------------------------
 
+# Short, stable hex digest of a string, using whichever tool the agent has.
+short_digest() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(printf '%s' "$1" | sha256sum)
+    elif command -v shasum >/dev/null 2>&1; then
+        out=$(printf '%s' "$1" | shasum -a 256)
+    else
+        out=$(printf '%s' "$1" | cksum)
+    fi
+    out="${out%% *}"
+    printf '%s' "${out:0:16}"
+}
+
 # Make a string valid as a Nexus tag name: only letters, digits, '_', '-' and '.',
 # not starting with '_' or '.', and at most 256 characters.
+# A longer name keeps its first 239 characters, then '-' and a 16-character digest
+# of the full original name. Names that differ only near the end (for example in
+# the Jenkins build number at the end of BUILD_TAG) therefore still get different
+# tags, and the same name always maps to the same tag, so an explicit
+# NEXUS_RELEASE_TAG can still be reused.
 sanitize_tag_name() {
     local name="${1//[^A-Za-z0-9._-]/-}"
     while [[ "$name" == [._]* ]]; do
         name="${name:1}"
     done
-    printf '%s' "${name:0:256}"
+    if [[ "${#name}" -gt 256 ]]; then
+        name="${name:0:239}-$(short_digest "$1")"
+    fi
+    printf '%s' "$name"
 }
 
 # Escape a value for use inside a JSON string literal.

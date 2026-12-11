@@ -42,7 +42,7 @@ A Bash script that uploads Maven release artifacts to a **Nexus 3 Repository** i
 | `NEXUS_API_PATH` | `service/rest/v1/components?repository=` | REST API path |
 | `M2RELEASE_GROUP_ID` | — | Maven group ID of the project |
 | `ARTIFACT_ID` / `M2RELEASE_ARTIFACT_ID` | — | Maven artifact ID (falls back to parsing `pom.xml`) |
-| `NEXUS_RELEASE_TAG` | `<groupId>-<version>-<BUILD_TAG>` | Name of the Nexus tag attached to every uploaded component. Characters other than letters, digits, `_`, `-` and `.` are replaced with `-` |
+| `NEXUS_RELEASE_TAG` | `<groupId>-<version>-<BUILD_TAG>` | Name of the Nexus tag attached to every uploaded component. Characters other than letters, digits, `_`, `-` and `.` are replaced with `-`. A name longer than 256 characters keeps its first 239 characters plus `-` and a 16-character hash of the full name, so long names stay distinct |
 | `NEXUS_TAGGING` | `true` | Set to `false` to upload without a release tag |
 
 ## Release Tags

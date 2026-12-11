@@ -441,6 +441,9 @@ try:
                'User-Agent': 'wso2-nexus-deployer'}
 
     def move(src, dst, criteria, label):
+        """Returns (ok, detail). Never raises: an HTTP error or a transport failure
+        (connection refused or reset, timeout, TLS error) is a failed move, so the
+        caller can still roll back and report every component."""
         params = {'repository': src}
         params.update(criteria)
         url = (f'{nexus_base}/service/rest/v1/staging/move/{urllib.parse.quote(dst)}?'
@@ -449,11 +452,16 @@ try:
         try:
             with urllib.request.urlopen(req) as resp:
                 status, body = resp.status, resp.read().decode('utf-8', 'replace')
+            ok = 200 <= status < 300
+            detail = f'HTTP {status} {body.strip()[:1000]}'
         except urllib.error.HTTPError as e:
-            status, body = e.code, e.read().decode('utf-8', 'replace')
-        ok = 200 <= status < 300
-        print(f"  {'✅' if ok else '❌'} {label}: HTTP {status} {body.strip()[:1000]}")
-        return ok
+            ok = False
+            detail = f"HTTP {e.code} {e.read().decode('utf-8', 'replace').strip()[:1000]}"
+        except Exception as e:
+            ok = False
+            detail = f'no response ({type(e).__name__}: {e})'
+        print(f"  {'✅' if ok else '❌'} {label}: {detail}")
+        return ok, detail
 
     # The components recorded (and downloaded) by 'Find Components in Staging'.
     components = []
@@ -470,12 +478,14 @@ try:
           + (f" (tag {tag})" if tag else ''))
     moved = []
     failed = None
+    failed_detail = ''
     for g, n, v in components:
         criteria = {'group': g, 'name': n, 'version': v}
         if tag:
             criteria['tag'] = tag
-        if not move(source_repo, target_repo, criteria, f'{g}:{n}:{v}'):
-            failed = f'{g}:{n}:{v}'
+        ok, detail = move(source_repo, target_repo, criteria, f'{g}:{n}:{v}')
+        if not ok:
+            failed, failed_detail = f'{g}:{n}:{v}', detail
             break
         moved.append((g, n, v))
 
@@ -485,6 +495,7 @@ try:
         # A partial move would split the release: Maven Central publishing is
         # skipped, and a re-run (which searches staging) could not find the
         # components already moved. Put them back so a re-run starts clean.
+        # Each move back is independent, so one failure does not stop the rest.
         print('')
         if moved:
             print(f"❌ Moving {failed} failed. Moving the {len(moved)} component(s) already moved "
@@ -493,10 +504,19 @@ try:
             print(f'❌ Moving {failed} failed.')
         stuck = []
         for g, n, v in reversed(moved):
-            if not move(target_repo, source_repo, {'group': g, 'name': n, 'version': v},
-                        f'{g}:{n}:{v} back to {source_repo}'):
+            ok, _ = move(target_repo, source_repo, {'group': g, 'name': n, 'version': v},
+                         f'{g}:{n}:{v} back to {source_repo}')
+            if not ok:
                 stuck.append(f'{g}:{n}:{v}')
+
         print('')
+        print(f'Failed move: {failed}: {failed_detail}')
+        if failed_detail.startswith('no response'):
+            # Nexus may have completed this move before the connection failed. It
+            # is not moved back automatically: releases might already have held
+            # this version, and moving that copy out would be worse.
+            print(f"⚠️  The request for {failed} got no response, so Nexus may or may not have moved it.")
+            print(f"   Check whether it is in '{source_repo}' or '{target_repo}' before re-running this pipeline.")
         if stuck:
             print(f"❌ These components are still in '{target_repo}' and were NOT published to Maven Central:")
             for s in stuck:
@@ -504,9 +524,10 @@ try:
             print(f"   Move them back to '{source_repo}' before re-running this pipeline:")
             print(f'   POST {nexus_base}/service/rest/v1/staging/move/{source_repo}'
                   f'?repository={target_repo}&group=<group>&name=<artifact>&version=<version>')
+        elif moved:
+            print(f"Every component this run moved is back in '{source_repo}'. Fix the cause above and re-run.")
         else:
-            print(f"Nothing was promoted: every selected component is back in '{source_repo}'. "
-                  'Fix the cause above and re-run.')
+            print('Nothing was moved. Fix the cause above and re-run.')
         sys.exit(1)
 
 except Exception:
