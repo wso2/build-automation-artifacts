@@ -36,6 +36,11 @@ import org.jenkinsci.plugins.configfiles.buildwrapper.ManagedFile
 import org.jenkinsci.plugins.envinject.EnvInjectBuildWrapper
 import org.jenkinsci.plugins.envinject.EnvInjectJobPropertyInfo
 
+// Config File Provider plugin: where managed files are stored
+import org.jenkinsci.plugins.configfiles.GlobalConfigFiles
+import org.jenkinsci.plugins.configfiles.folder.FolderConfigFileProperty
+import com.cloudbees.hudson.plugins.folder.AbstractFolder
+
 // Managed Scripts plugin (post-build steps)
 import org.jenkinsci.plugins.managedscripts.ScriptBuildStep
 
@@ -60,6 +65,17 @@ def EXCLUDED_FOLDERS = ["iam-cloud"]
 // Set to false to actually apply changes; true = report only (safe default)
 def DRY_RUN = true
 
+// ID of the managed Maven settings.xml that maven-central.sh reads through
+// $CENTRAL_SETTINGS_XML (Manage Jenkins → Managed files, or a folder's Config Files).
+// The script refuses to run while this is still the placeholder, and skips any job
+// that cannot see the file.
+def SETTINGS_FILE_ID = "<file_id>"
+
+// Post-build steps (nexus-sh, maven-central-sh) run only when the build result is
+// at least this good. SUCCESS = "Run only if build succeeds", so a failed release
+// build is never uploaded to Nexus or published to Maven Central.
+def RUN_POST_STEPS_IF = Result.SUCCESS
+
 // ============================================================
 // === HELPERS
 // ============================================================
@@ -70,16 +86,102 @@ def isExcluded(Job job, List<String> excluded) {
 }
 
 /**
- * Apply all 6 configuration steps to a single FreeStyle/Maven job.
- * Returns true if any change was made (or would be made in dry-run).
+ * Where a managed config file with this ID is stored: "global", or the folders
+ * that hold it. Returns null when no such file exists anywhere.
  */
-def updateJob(job, boolean dryRun) {
+def configFileHome(String fileId) {
+    def homes = []
+    def global = GlobalConfigFiles.get().getById(fileId)
+    if (global) homes << "global '${global.name}'"
+    Jenkins.get().getAllItems(AbstractFolder).each { folder ->
+        def c = folder.getProperties().get(FolderConfigFileProperty)?.getById(fileId)
+        if (c) homes << "folder '${folder.fullName}' ('${c.name}')"
+    }
+    return homes ? homes.join(", ") : null
+}
+
+/**
+ * Whether a job can use a managed config file, using the same lookup as the
+ * Config File Provider plugin: the job's folder, each parent folder, then global.
+ * Returns where it was found, or null.
+ */
+def configFileVisibleFrom(job, String fileId) {
+    def parent = job.getParent()
+    while (parent != null) {
+        if (parent instanceof AbstractFolder &&
+                parent.getProperties().get(FolderConfigFileProperty)?.getById(fileId)) {
+            return "folder '${parent.fullName}'"
+        }
+        if (parent instanceof Jenkins) {
+            return GlobalConfigFiles.get().getById(fileId) ? "global" : null
+        }
+        parent = parent.getParent()
+    }
+    return null
+}
+
+// --- BEGIN normalizeFileBinding (unit-tested on its own) ---
+/**
+ * Make `variable` bound to exactly one managed file, `fileId`, across the job's
+ * "Provide Configuration files" sections (fileLists: one list of entries per section).
+ *
+ * Returns null when nothing is bound to `variable` yet (the caller adds an entry),
+ * an empty list when it is already bound once to `fileId`, or the list of actions
+ * taken (or that would be taken in dry-run):
+ *   - an entry with another file ID (for example the "<file_id>" placeholder)
+ *     is switched to `fileId` when no correct entry exists,
+ *   - every other entry for `variable` is removed, so it is never bound twice.
+ * Entries for other variables are left alone. makeEntry(fileId, target, variable)
+ * creates a new entry.
+ */
+def normalizeFileBinding(List fileLists, String fileId, String variable, boolean dryRun, Closure makeEntry) {
+    def bound = []   // [list, entry] pairs
+    fileLists.each { list -> list.each { entry -> if (entry.variable == variable) bound << [list, entry] } }
+    if (bound.isEmpty()) return null
+
+    def actions = []
+    def keep = bound.find { it[1].fileId == fileId }
+    if (keep == null) {
+        keep = bound[0]
+        actions << "switch '${keep[1].fileId}' → '${fileId}'".toString()
+        if (!dryRun) {
+            def list = keep[0]
+            def idx  = list.findIndexOf { it.is(keep[1]) }
+            list.set(idx, makeEntry(fileId, keep[1].targetLocation ?: "", variable))
+        }
+    }
+    bound.each { pair ->
+        if (pair.is(keep)) return
+        actions << "remove extra binding '${pair[1].fileId}'".toString()
+        if (!dryRun) {
+            def list = pair[0]
+            list.removeAt(list.findIndexOf { it.is(pair[1]) })
+        }
+    }
+    return actions
+}
+// --- END normalizeFileBinding ---
+
+/**
+ * Apply the configuration steps to a single Maven job.
+ * Returns true if any change was made (or would be made in dry-run), false if
+ * none was needed, or null if the job was skipped because of an error.
+ */
+def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf) {
     def wrappers   = job.getBuildWrappersList()
     def m2Release  = wrappers.find { it instanceof M2ReleaseBuildWrapper }
 
     if (!m2Release) {
         println "  ⏭️  No M2ReleaseBuildWrapper found — skipping."
         return false
+    }
+
+    // Bind only a settings file this job can actually use. A file the job cannot
+    // see shows as "please select" in the job config and breaks the build.
+    if (!configFileVisibleFrom(job, settingsFileId)) {
+        println "  ❌ Settings file '${settingsFileId}' is not visible from this job: it is neither global"
+        println "     nor stored on one of this job's folders. Skipping the job; nothing changed."
+        return null
     }
 
     def changed = false
@@ -121,33 +223,35 @@ def updateJob(job, boolean dryRun) {
     }
 
     // ------------------------------------------------------------------
-    // 2. Config File Provider — file id: maven-settings-xml →
-    //    variable: CENTRAL_SETTINGS_XML
+    // 2. Config File Provider — bind the settings file (SETTINGS_FILE_ID)
+    //    to CENTRAL_SETTINGS_XML exactly once. A binding to any other file
+    //    ID (for example the "<file_id>" placeholder from an earlier run)
+    //    is switched to the right file, and extra bindings are removed.
     // ------------------------------------------------------------------
-    def cfgFileId  = "<file_id>"
+    def cfgFileId  = settingsFileId
     def cfgFileVar = "CENTRAL_SETTINGS_XML"
 
-    def cfgWrapper = wrappers.find { it instanceof ConfigFileBuildWrapper }
-    if (cfgWrapper) {
-        def managedFiles = cfgWrapper.getManagedFiles()
-        def existingFile = managedFiles.find {
-            it.fileId == cfgFileId && it.variable == cfgFileVar
-        }
-        if (!existingFile) {
+    def cfgWrappers = wrappers.findAll { it instanceof ConfigFileBuildWrapper }
+    def bindingActions = normalizeFileBinding(cfgWrappers.collect { it.getManagedFiles() }, cfgFileId, cfgFileVar, dryRun,
+            { String id, String target, String variable -> new ManagedFile(id, target, variable) })
+
+    if (bindingActions == null) {
+        if (cfgWrappers) {
             println "  ➕ [2] Adding managed config file '${cfgFileId}' → \$${cfgFileVar} to existing ConfigFileBuildWrapper."
             if (!dryRun) {
-                managedFiles.add(new ManagedFile(cfgFileId, "", cfgFileVar))
+                cfgWrappers[0].getManagedFiles().add(new ManagedFile(cfgFileId, "", cfgFileVar))
             }
-            changed = true
         } else {
-            println "  ✅ [2] Config file '${cfgFileId}' already bound to \$${cfgFileVar}."
+            println "  ➕ [2] Creating new ConfigFileBuildWrapper with managed file '${cfgFileId}' → \$${cfgFileVar}."
+            if (!dryRun) {
+                wrappers.add(new ConfigFileBuildWrapper([new ManagedFile(cfgFileId, "", cfgFileVar)]))
+            }
         }
+        changed = true
+    } else if (bindingActions.isEmpty()) {
+        println "  ✅ [2] Config file '${cfgFileId}' already bound to \$${cfgFileVar}."
     } else {
-        println "  ➕ [2] Creating new ConfigFileBuildWrapper with managed file '${cfgFileId}' → \$${cfgFileVar}."
-        if (!dryRun) {
-            def newWrapper = new ConfigFileBuildWrapper([new ManagedFile(cfgFileId, "", cfgFileVar)])
-            wrappers.add(newWrapper)
-        }
+        bindingActions.each { println "  🛠️  [2] \$${cfgFileVar}: ${it}" }
         changed = true
     }
 
@@ -276,14 +380,19 @@ def updateJob(job, boolean dryRun) {
     }
 
     // ------------------------------------------------------------------
-    // 5 & 6. Post-build Steps — ensure both managed scripts are present
-    //        in the correct order: nexus-sh first, then maven-central-sh.
+    // 5 & 6. Post-build Steps — ensure a Nexus upload step and
+    //        maven-central-sh are present, the Nexus step first.
+    //
+    //    Any of NEXUS_STEP_IDS counts as the Nexus upload step: MI jobs use
+    //    nexus-sh-mi, and adding nexus-sh next to it would upload twice.
     //
     //    ScriptBuildStep constructor varies by plugin version; use
     //    reflection to pick the right one at runtime.
     // ------------------------------------------------------------------
-    def requiredScripts = ["nexus-sh", "maven-central-sh"]
-    def postSteps       = job.getPostbuilders()
+    def NEXUS_STEP_IDS = ["nexus-sh", "nexus-sh-mi"]
+    def isNexusStep    = { it instanceof ScriptBuildStep && it.buildStepId in NEXUS_STEP_IDS }
+    def isCentralStep  = { it instanceof ScriptBuildStep && it.buildStepId == "maven-central-sh" }
+    def postSteps      = job.getPostbuilders()
 
     // Helper: build a ScriptBuildStep for a given scriptId via reflection.
     // Returns the step instance, or null and prints a warning if no suitable
@@ -312,30 +421,44 @@ def updateJob(job, boolean dryRun) {
         return ctor.newInstance(args as Object[])
     }
 
-    // --- 5 & 6a: ensure each script is present ---
-    requiredScripts.eachWithIndex { scriptId, idx ->
-        def stepNum  = idx + 5
-        def existing = postSteps.find { it instanceof ScriptBuildStep && it.buildStepId == scriptId }
-        if (!existing) {
-            println "  ➕ [${stepNum}] Adding post-build ScriptBuildStep id='${scriptId}'."
-            if (!dryRun) {
-                def step = buildScriptStep(scriptId, stepNum)
-                if (step) postSteps.add(step)
-            }
-            changed = true
-        } else {
-            println "  ✅ [${stepNum}] Post-build script '${scriptId}' already present."
+    // --- 5: ensure a Nexus upload step is present ---
+    def nexusSteps = postSteps.findAll(isNexusStep)
+    if (nexusSteps.isEmpty()) {
+        println "  ➕ [5] Adding post-build ScriptBuildStep id='nexus-sh'."
+        if (!dryRun) {
+            def step = buildScriptStep("nexus-sh", 5)
+            if (step) postSteps.add(step)
+        }
+        changed = true
+    } else {
+        println "  ✅ [5] Nexus upload step '${nexusSteps[0].buildStepId}' already present."
+        if (nexusSteps.size() > 1) {
+            // Not removed automatically: only the job owner knows which one is intended.
+            println "  ⚠️  [5] ${nexusSteps.size()} Nexus upload steps (${nexusSteps*.buildStepId.join(', ')}): the release"
+            println "       would be uploaded more than once. Remove the one this job should not use."
         }
     }
 
-    // --- 6b: enforce order — nexus-sh must precede maven-central-sh ---
-    def nexusStep   = postSteps.find { it instanceof ScriptBuildStep && it.buildStepId == "nexus-sh" }
-    def centralStep = postSteps.find { it instanceof ScriptBuildStep && it.buildStepId == "maven-central-sh" }
+    // --- 6: ensure maven-central-sh is present ---
+    if (!postSteps.find(isCentralStep)) {
+        println "  ➕ [6] Adding post-build ScriptBuildStep id='maven-central-sh'."
+        if (!dryRun) {
+            def step = buildScriptStep("maven-central-sh", 6)
+            if (step) postSteps.add(step)
+        }
+        changed = true
+    } else {
+        println "  ✅ [6] Post-build script 'maven-central-sh' already present."
+    }
+
+    // --- 6b: enforce order — the Nexus step must precede maven-central-sh ---
+    def nexusStep   = postSteps.find(isNexusStep)
+    def centralStep = postSteps.find(isCentralStep)
     if (nexusStep && centralStep) {
         def nexusIdx   = postSteps.indexOf(nexusStep)
         def centralIdx = postSteps.indexOf(centralStep)
         if (nexusIdx > centralIdx) {
-            println "  🔀 [6b] Post-build scripts are in wrong order (maven-central-sh before nexus-sh). Reordering."
+            println "  🔀 [6b] Post-build scripts are in wrong order (maven-central-sh before ${nexusStep.buildStepId}). Reordering."
             if (!dryRun) {
                 postSteps.remove(nexusStep)
                 postSteps.remove(centralStep)
@@ -344,8 +467,35 @@ def updateJob(job, boolean dryRun) {
             }
             changed = true
         } else {
-            println "  ✅ [6b] Post-build script order is correct (nexus-sh before maven-central-sh)."
+            println "  ✅ [6b] Post-build script order is correct (${nexusStep.buildStepId} before maven-central-sh)."
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 7. Run post-build steps only when the build succeeds.
+    //
+    //    Maven projects default to "Run regardless of build result", which
+    //    uploads and publishes a release whose build failed (for example,
+    //    when release:prepare cannot push to Git).
+    // ------------------------------------------------------------------
+    def describeRunIf = { Result r ->
+        r == Result.SUCCESS  ? "only if build succeeds" :
+        r == Result.UNSTABLE ? "only if build succeeds or is unstable" :
+                               "regardless of build result"
+    }
+    if (job.respondsTo("getRunPostStepsIfResult") && job.respondsTo("setRunPostStepsIfResult")) {
+        def currentRunIf = job.getRunPostStepsIfResult()
+        if (currentRunIf != runPostStepsIf) {
+            println "  ➕ [7] Post-build steps run ${describeRunIf(currentRunIf)}; changing to: run ${describeRunIf(runPostStepsIf)}."
+            if (!dryRun) {
+                job.setRunPostStepsIfResult(runPostStepsIf)
+            }
+            changed = true
+        } else {
+            println "  ✅ [7] Post-build steps already run ${describeRunIf(currentRunIf)}."
+        }
+    } else {
+        println "  ⚠️  [7] This job type has no post-step run condition (${job.getClass().simpleName}) — skipped."
     }
 
     return changed
@@ -423,10 +573,25 @@ if (MODE == "single") {
     return
 }
 
+// Refuse to bind a settings file that does not exist: that is what leaves jobs
+// with a "please select" config file entry.
+if (!SETTINGS_FILE_ID?.trim() || SETTINGS_FILE_ID.trim() == "<file_id>") {
+    println "❌ SETTINGS_FILE_ID is not set. Set it to the ID of the managed Maven settings.xml"
+    println "   (Manage Jenkins → Managed files) before running. Nothing changed."
+    return
+}
+def settingsFileHome = configFileHome(SETTINGS_FILE_ID)
+if (!settingsFileHome) {
+    println "❌ No managed config file has the ID '${SETTINGS_FILE_ID}' (checked global and all folders)."
+    println "   Check SETTINGS_FILE_ID. Nothing changed."
+    return
+}
+
 println "=" * 70
-println "Mode      : ${MODE}"
-println "Dry-run   : ${DRY_RUN}"
-println "Jobs found: ${jobsToProcess.size()}"
+println "Mode         : ${MODE}"
+println "Dry-run      : ${DRY_RUN}"
+println "Settings file: ${SETTINGS_FILE_ID} (${settingsFileHome})"
+println "Jobs found   : ${jobsToProcess.size()}"
 println "=" * 70
 
 int updatedCount = 0
@@ -444,9 +609,11 @@ jobsToProcess.each { job ->
     println "\n🔍 Processing: ${job.fullName}"
 
     try {
-        def changed = updateJob(job, DRY_RUN)
+        def changed = updateJob(job, DRY_RUN, SETTINGS_FILE_ID, RUN_POST_STEPS_IF)
 
-        if (changed) {
+        if (changed == null) {
+            errorCount++
+        } else if (changed) {
             if (!DRY_RUN) {
                 job.save()
                 println "  💾 Changes saved."
