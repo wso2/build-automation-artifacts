@@ -201,12 +201,16 @@ def normalizeFileBinding(List fileLists, String fileId, String variable, boolean
  * Resolve the folder-mode paths and collect the jobs under them.
  *
  * folderPaths may be a list or a single string. Paths are trimmed, stripped of
- * leading and trailing "/", and de-duplicated. A path inside another listed path
- * is not walked again: its jobs come with the outer folder.
+ * leading and trailing "/", and de-duplicated, so "/my-folder/" is "my-folder". An
+ * entry left empty by that ("", "/", null) is never dropped quietly: it is returned
+ * in invalid, so the caller stops instead of running on the other folders. A path
+ * inside another listed path is not walked again: its jobs come with the outer
+ * folder.
  * isFolder(path) says whether a path names a Jenkins folder; allJobs are the
  * candidate jobs (anything with a fullName).
  *
  * Returns a map:
+ *   invalid: the entries that are empty once cleaned, as given
  *   folders: the cleaned paths, in the order given
  *   missing: paths that are not folders
  *   nested : path → the listed folder that already contains it
@@ -215,8 +219,9 @@ def normalizeFileBinding(List fileLists, String fileId, String variable, boolean
  */
 def collectFolderJobs(folderPaths, List allJobs, Closure isFolder) {
     def given   = folderPaths instanceof Collection ? folderPaths : [folderPaths]
-    def folders = given.collect { it == null ? "" : it.toString().trim().replaceAll(/^\/+|\/+$/, "") }
-                       .findAll { it }.unique()
+    def clean   = { it == null ? "" : it.toString().trim().replaceAll(/^\/+|\/+$/, "") }
+    def invalid = given.findAll { !clean(it) }.collect { String.valueOf(it) }
+    def folders = given.collect(clean).findAll { it }.unique()
     def missing = folders.findAll { !isFolder(it) }
     def nested  = [:]
     folders.each { path ->
@@ -231,25 +236,63 @@ def collectFolderJobs(folderPaths, List allJobs, Closure isFolder) {
         counts[path] = found.size()
         jobs.addAll(found)
     }
-    return [folders: folders, missing: missing, nested: nested, counts: counts, jobs: jobs]
+    return [invalid: invalid, folders: folders, missing: missing, nested: nested, counts: counts, jobs: jobs]
 }
 // --- END collectFolderJobs ---
 
 // --- BEGIN repoUrls (unit-tested on its own) ---
-/** Whether two repository URLs are the same, ignoring surrounding spaces and trailing "/". */
+/**
+ * Whether two repository URLs are the same, ignoring surrounding spaces and
+ * trailing "/". A missing or blank URL never matches, not even another blank one.
+ */
 def sameRepoUrl(String a, String b) {
-    def norm = { String u -> u == null ? null : u.trim().replaceAll(/\/+$/, "") }
-    return norm(a) == norm(b)
+    def norm = { String u -> u == null ? "" : u.trim().replaceAll(/\/+$/, "") }
+    def x = norm(a)
+    return x != "" && x == norm(b)
 }
 // --- END repoUrls ---
 
 // --- BEGIN addToDarguments (unit-tested on its own) ---
 /**
+ * Where the first -Darguments option is in the goals, or null when there is none:
+ * [start, end, quote, inner]. A value in "..." or '...' ends at its closing quote,
+ * and inner is the text between the quotes. Any other value ends at the first
+ * whitespace outside quotes, the way Jenkins splits the goals into arguments, so
+ * -Darguments=-Dx="a b" is one option; quote is then "" and inner is the raw value.
+ */
+def findDarguments(String goals) {
+    def m = (goals =~ /-Darguments\s*=\s*/)
+    if (!m.find()) return null
+    int start = m.start()
+    int i = m.end()
+    def first = i < goals.length() ? goals.substring(i, i + 1) : ""
+    if (first == '"' || first == "'") {
+        int close = goals.indexOf(first, i + 1)
+        if (close >= 0) return [start: start, end: close + 1, quote: first, inner: goals.substring(i + 1, close)]
+    }
+    String open = null
+    int j = i
+    while (j < goals.length()) {
+        def c = goals.substring(j, j + 1)
+        if (open != null) { if (c == open) open = null }
+        else if (c == '"' || c == "'") open = c
+        else if (Character.isWhitespace(c.charAt(0))) break
+        j++
+    }
+    return [start: start, end: j, quote: "", inner: goals.substring(i, j)]
+}
+
+/**
  * Release goals with `flag` added inside -Darguments, which the release plugin
  * passes on to the forked release:perform build. Returns the goals unchanged
  * when the flag is already there, and appends -Darguments="flag" when the goals
- * have no -Darguments. An unquoted -Darguments value is quoted, because it
- * cannot hold a second argument otherwise.
+ * have no -Darguments.
+ *
+ * An unquoted value is quoted, because it cannot hold a second argument
+ * otherwise. An unquoted value that contains quotes, such as
+ * -Darguments=-DskipTests="true -Dx=y", is kept as it is: the flag goes inside
+ * its last quoted part, or is added as a quoted part right after it, which
+ * Jenkins joins to the same argument.
  *
  * The new text is spliced in by position, not with replaceFirst: replaceFirst
  * reads a "$" in the goals (for example -Dgpg.passphrase=$GPG_PASSPHRASE) as a
@@ -257,15 +300,23 @@ def sameRepoUrl(String a, String b) {
  */
 def addToDarguments(String goals, String flag) {
     goals = goals ?: ""
-    def matcher = (goals =~ /-Darguments\s*=\s*(["'])(.*?)\1|-Darguments\s*=\s*(\S+)/)
-    if (!matcher.find()) {
+    def d = findDarguments(goals)
+    if (d == null) {
         return "${goals} -Darguments=\"${flag}\"".toString().trim()
     }
-    def inner = matcher.group(2) ?: matcher.group(3) ?: ""
+    String inner = d.inner
     if (inner.contains(flag)) return goals
-    def quote    = matcher.group(1) ?: (inner.contains('"') ? "'" : '"')
-    def newInner = inner ? "${inner} ${flag}" : flag
-    return (goals.substring(0, matcher.start()) + "-Darguments=${quote}${newInner}${quote}" + goals.substring(matcher.end())).toString()
+    String value
+    if (d.quote) {
+        value = d.quote + (inner ? "${inner} ${flag}" : flag) + d.quote
+    } else if (!inner.contains('"') && !inner.contains("'")) {
+        value = '"' + (inner ? "${inner} ${flag}" : flag) + '"'
+    } else if (inner.endsWith('"') || inner.endsWith("'")) {
+        value = inner.substring(0, inner.length() - 1) + " ${flag}" + inner.substring(inner.length() - 1)
+    } else {
+        value = inner + "\" ${flag}\""
+    }
+    return (goals.substring(0, d.start) + "-Darguments=" + value + goals.substring(d.end)).toString()
 }
 // --- END addToDarguments ---
 
@@ -719,6 +770,11 @@ if (MODE == "single") {
 } else if (MODE == "folder") {
     def found = collectFolderJobs(FOLDER_PATHS, buildJobs(), isFolder)
 
+    if (found.invalid) {
+        println "❌ FOLDER_PATHS has an entry that is empty or only \"/\": ${found.invalid.collect { "'${it}'" }.join(', ')}."
+        println "   Remove it. Nothing changed."
+        return
+    }
     if (found.folders.isEmpty()) {
         println "❌ FOLDER_PATHS is empty. List at least one folder, e.g. [\"my-folder\"]."
         return
@@ -761,6 +817,11 @@ if (MODE == "single") {
     def allJobs = buildJobs()
     def found   = collectFolderJobs(FOLDER_PATHS, allJobs, isFolder)
 
+    if (found.invalid) {
+        println "❌ FOLDER_PATHS has an entry that is empty or only \"/\": ${found.invalid.collect { "'${it}'" }.join(', ')}."
+        println "   Remove it, or set FOLDER_PATHS = [] to list every job."
+        return
+    }
     if (found.folders) {
         println "Jobs under FOLDER_PATHS (what MODE=\"folder\" would process):"
         int total = 0, releases = 0, excluded = 0, disabled = 0, toCheck = 0
@@ -862,8 +923,10 @@ if (!settingsFileHome) {
     return
 }
 
-if (!OLD_SNAPSHOT_REPO_URLS.any { it?.toString()?.trim() } || !NEW_SNAPSHOT_REPO_URL?.trim()) {
-    println "❌ OLD_SNAPSHOT_REPO_URLS and NEW_SNAPSHOT_REPO_URL must both be set (step 8). Nothing changed."
+// A blank entry would match a deploy step that has no URL at all, so every entry must be set.
+if (!(OLD_SNAPSHOT_REPO_URLS instanceof Collection) || OLD_SNAPSHOT_REPO_URLS.isEmpty() ||
+        OLD_SNAPSHOT_REPO_URLS.any { !it?.toString()?.trim() } || !NEW_SNAPSHOT_REPO_URL?.trim()) {
+    println "❌ OLD_SNAPSHOT_REPO_URLS (a list with no empty entries) and NEW_SNAPSHOT_REPO_URL must both be set (step 8). Nothing changed."
     return
 }
 
@@ -884,6 +947,7 @@ int updatedCount  = 0
 int skippedCount  = 0
 int disabledCount = 0
 int errorCount    = 0
+int saveFailCount = 0   // errors raised by the save itself: the job may already be saved
 
 jobsToProcess.each { job ->
     if (isExcluded(job, EXCLUDED_FOLDERS)) {
@@ -903,6 +967,7 @@ jobsToProcess.each { job ->
     // time a build wrapper or post-build step is added, so a failure partway
     // through would leave it half-updated on disk.
     def bulk = DRY_RUN ? null : new BulkChange(job)
+    boolean saving = false
     try {
         def changed = updateJob(job, DRY_RUN, SETTINGS_FILE_ID, RUN_POST_STEPS_IF, OLD_SNAPSHOT_REPO_URLS, NEW_SNAPSHOT_REPO_URL)
 
@@ -910,7 +975,9 @@ jobsToProcess.each { job ->
             errorCount++
         } else if (changed) {
             if (!DRY_RUN) {
+                saving = true
                 bulk.commit()
+                saving = false
                 println "  💾 Changes saved."
             } else {
                 println "  📝 [DRY-RUN] Changes would be applied."
@@ -927,12 +994,22 @@ jobsToProcess.each { job ->
         if (!DRY_RUN) {
             // The edits made before the failure are still in memory: drop them.
             bulk.abort()
+            if (saving) {
+                // Jenkins writes config.xml before the rest of save(), so an error
+                // raised by the save does not mean nothing was written.
+                saveFailCount++
+                println "  ⚠️  The save itself failed, after Jenkins may already have written the job's config.xml."
+                println "     This run's changes may be saved. Check the job's configuration."
+            }
             try {
                 job.doReload()
-                println "  ↩️  Nothing saved: the job was reloaded from disk, unchanged by this run."
+                println(saving ? "  ↩️  The job was reloaded from disk: it now holds whatever the save wrote."
+                               : "  ↩️  Nothing saved: the job was reloaded from disk, unchanged by this run.")
             } catch (Exception reloadError) {
-                println "  ⚠️  Nothing saved, but reloading the job failed (${reloadError.getClass().simpleName}: ${reloadError.getMessage()})."
-                println "     Until Jenkins reloads it, its in-memory config may hold some of this run's edits."
+                println "  ⚠️  ${saving ? 'The save outcome is unknown' : 'Nothing saved'}, but reloading the job failed (${reloadError.getClass().simpleName}: ${reloadError.getMessage()})."
+                println "     Its in-memory config may hold this run's edits while the file on disk does not. Reload it, with"
+                println "     Jenkins.get().getItemByFullName('${job.fullName}').doReload() in the Script Console or by restarting"
+                println "     Jenkins, and check its configuration before running this script again."
             }
         }
     } finally {
@@ -944,6 +1021,9 @@ println "\n" + "=" * 70
 println "Summary: ${updatedCount} job(s) updated, ${skippedCount} skipped, ${disabledCount} disabled (not touched), ${errorCount} error(s)."
 if (errorCount > 0) {
     println "⚠️  ${errorCount} job(s) failed — see ❌ lines above for details."
+    if (saveFailCount > 0) {
+        println "⚠️  ${saveFailCount} of them failed while saving: their changes may already be saved. Check those jobs."
+    }
 }
 if (DRY_RUN) {
     println "⚠️  DRY_RUN=true — no changes were written. Set DRY_RUN=false to apply."

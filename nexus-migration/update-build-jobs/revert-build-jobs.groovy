@@ -136,12 +136,16 @@ def isDisabledJob(job) {
  * Resolve the folder-mode paths and collect the jobs under them.
  *
  * folderPaths may be a list or a single string. Paths are trimmed, stripped of
- * leading and trailing "/", and de-duplicated. A path inside another listed path
- * is not walked again: its jobs come with the outer folder.
+ * leading and trailing "/", and de-duplicated, so "/my-folder/" is "my-folder". An
+ * entry left empty by that ("", "/", null) is never dropped quietly: it is returned
+ * in invalid, so the caller stops instead of running on the other folders. A path
+ * inside another listed path is not walked again: its jobs come with the outer
+ * folder.
  * isFolder(path) says whether a path names a Jenkins folder; allJobs are the
  * candidate jobs (anything with a fullName).
  *
  * Returns a map:
+ *   invalid: the entries that are empty once cleaned, as given
  *   folders: the cleaned paths, in the order given
  *   missing: paths that are not folders
  *   nested : path → the listed folder that already contains it
@@ -150,8 +154,9 @@ def isDisabledJob(job) {
  */
 def collectFolderJobs(folderPaths, List allJobs, Closure isFolder) {
     def given   = folderPaths instanceof Collection ? folderPaths : [folderPaths]
-    def folders = given.collect { it == null ? "" : it.toString().trim().replaceAll(/^\/+|\/+$/, "") }
-                       .findAll { it }.unique()
+    def clean   = { it == null ? "" : it.toString().trim().replaceAll(/^\/+|\/+$/, "") }
+    def invalid = given.findAll { !clean(it) }.collect { String.valueOf(it) }
+    def folders = given.collect(clean).findAll { it }.unique()
     def missing = folders.findAll { !isFolder(it) }
     def nested  = [:]
     folders.each { path ->
@@ -166,53 +171,120 @@ def collectFolderJobs(folderPaths, List allJobs, Closure isFolder) {
         counts[path] = found.size()
         jobs.addAll(found)
     }
-    return [folders: folders, missing: missing, nested: nested, counts: counts, jobs: jobs]
+    return [invalid: invalid, folders: folders, missing: missing, nested: nested, counts: counts, jobs: jobs]
 }
 // --- END collectFolderJobs ---
 
 // --- BEGIN repoUrls (unit-tested on its own) ---
-/** Whether two repository URLs are the same, ignoring surrounding spaces and trailing "/". */
+/**
+ * Whether two repository URLs are the same, ignoring surrounding spaces and
+ * trailing "/". A missing or blank URL never matches, not even another blank one.
+ */
 def sameRepoUrl(String a, String b) {
-    def norm = { String u -> u == null ? null : u.trim().replaceAll(/\/+$/, "") }
-    return norm(a) == norm(b)
+    def norm = { String u -> u == null ? "" : u.trim().replaceAll(/\/+$/, "") }
+    def x = norm(a)
+    return x != "" && x == norm(b)
 }
 // --- END repoUrls ---
 
 // --- BEGIN removeFromDarguments (unit-tested on its own) ---
 /**
+ * Where the first -Darguments option is in the goals, or null when there is none:
+ * [start, end, quote, inner]. A value in "..." or '...' ends at its closing quote,
+ * and inner is the text between the quotes. Any other value ends at the first
+ * whitespace outside quotes, the way Jenkins splits the goals into arguments, so
+ * -Darguments=-Dx="a b" is one option; quote is then "" and inner is the raw value.
+ */
+def findDarguments(String goals) {
+    def m = (goals =~ /-Darguments\s*=\s*/)
+    if (!m.find()) return null
+    int start = m.start()
+    int i = m.end()
+    def first = i < goals.length() ? goals.substring(i, i + 1) : ""
+    if (first == '"' || first == "'") {
+        int close = goals.indexOf(first, i + 1)
+        if (close >= 0) return [start: start, end: close + 1, quote: first, inner: goals.substring(i + 1, close)]
+    }
+    String open = null
+    int j = i
+    while (j < goals.length()) {
+        def c = goals.substring(j, j + 1)
+        if (open != null) { if (c == open) open = null }
+        else if (c == '"' || c == "'") open = c
+        else if (Character.isWhitespace(c.charAt(0))) break
+        j++
+    }
+    return [start: start, end: j, quote: "", inner: goals.substring(i, j)]
+}
+
+/**
+ * `s` without `flag` where it stands as a whole argument outside quotes, together
+ * with the whitespace before it. A flag inside another option's quoted value,
+ * such as -Dlabel="a -Dmaven.deploy.skip=true b", is kept.
+ */
+def dropToken(String s, String flag) {
+    def out = new StringBuilder()
+    String open = null
+    int i = 0
+    while (i < s.length()) {
+        if (open == null && s.startsWith(flag, i) &&
+                (i == 0 || Character.isWhitespace(s.charAt(i - 1))) &&
+                (i + flag.length() == s.length() || Character.isWhitespace(s.charAt(i + flag.length())))) {
+            int k = out.length()
+            while (k > 0 && Character.isWhitespace(out.charAt(k - 1))) k--
+            out.setLength(k)
+            i += flag.length()
+            continue
+        }
+        def c = s.substring(i, i + 1)
+        if (open != null) { if (c == open) open = null }
+        else if (c == '"' || c == "'") open = c
+        out.append(c)
+        i++
+    }
+    return out.toString()
+}
+
+/**
  * Release goals without `flag`: the reverse of update-build-jobs.groovy's step 4.
  *
- * The flag is removed from the -Darguments block. A block left empty is removed
- * whole, as when step 4 appended -Darguments="flag" to goals that had none. The
- * flag is also removed where it stands on its own in the goals: an earlier
- * version of step 4 put it there after an unquoted -Darguments value. Returns
- * the goals unchanged when the flag is not there.
+ * The flag is removed from the -Darguments value. A value left empty is removed
+ * whole, as when step 4 appended -Darguments="flag" to goals that had none. In an
+ * unquoted value that contains quotes, the flag is removed from where step 4 puts
+ * it: inside the last quoted part, or as a quoted part of its own at the end. The
+ * flag is also removed where it stands on its own in the goals, outside quotes:
+ * an earlier version of step 4 put it there after an unquoted -Darguments value.
+ * Returns the goals unchanged when the flag is not there.
  *
  * Edited by position, not with replaceFirst, so "$" in the goals (for example
  * -Dgpg.passphrase=$GPG_PASSPHRASE) is kept as is.
  */
 def removeFromDarguments(String goals, String flag) {
     goals = goals ?: ""
-    def pattern = "(^|\\s+)" + java.util.regex.Pattern.quote(flag) + "(?=\\s|\$)"
-    def drop    = { String s -> s.replaceAll(pattern, "") }   // an empty replacement has no "$" to misread
-
-    def matcher = (goals =~ /-Darguments\s*=\s*(["'])(.*?)\1|-Darguments\s*=\s*(\S+)/)
-    if (!matcher.find()) {
-        def without = drop(goals)
+    def d = findDarguments(goals)
+    if (d == null) {
+        def without = dropToken(goals, flag)
         return without == goals ? goals : without.trim()
     }
-    def left  = goals.substring(0, matcher.start())
-    def right = goals.substring(matcher.end())
-    def quote = matcher.group(1) ?: ""
-    def inner = matcher.group(2) ?: matcher.group(3) ?: ""
+    def left  = goals.substring(0, d.start)
+    def right = goals.substring(d.end)
+    String inner = d.inner
+    String newInner = inner
+    if (!d.quote && (inner.contains('"') || inner.contains("'"))) {
+        def f = java.util.regex.Pattern.quote(flag)
+        def own = (inner =~ /(["'])\s+${f}\1$/)          // ..." flag"  (added as a part of its own)
+        def last = (inner =~ /\s+${f}(?=["']$)/)           // ...flag"    (inside the last quoted part)
+        if (own.find()) newInner = inner.substring(0, own.start())
+        else if (last.find()) newInner = inner.substring(0, last.start()) + inner.substring(last.end())
+    }
+    newInner = dropToken(newInner, flag)
 
-    def newLeft  = drop(left)
-    def newRight = drop(right)
-    def newInner = drop(inner)
+    def newLeft  = dropToken(left, flag)
+    def newRight = dropToken(right, flag)
     if (newLeft == left && newRight == right && newInner == inner) return goals
 
     newInner = newInner.trim()
-    def block = newInner ? "-Darguments=${quote}${newInner}${quote}".toString() : ""
+    def block = newInner ? "-Darguments=${d.quote}${newInner}${d.quote}".toString() : ""
     return [newLeft.replaceAll(/\s+$/, ""), block, newRight.replaceAll(/^\s+/, "")].findAll { it }.join(" ")
 }
 // --- END removeFromDarguments ---
@@ -248,12 +320,16 @@ def setEnvInjectContent(info, String content) {
     throw new IllegalStateException("No propertiesContent field in ${info.getClass().name}: cannot change EnvInject Properties Content")
 }
 
-/** True when an EnvInject wrapper's settings are all blank, so it does nothing. */
-def envInjectIsEmpty(info) {
+/**
+ * True when an EnvInject wrapper would do nothing with `propertiesContent` as its
+ * Properties Content: every other setting is blank too.
+ */
+def envInjectIsEmpty(info, String propertiesContent) {
     if (info == null) return true
-    def values = ["getPropertiesFilePath", "getPropertiesContent", "getScriptFilePath", "getScriptContent", "getGroovyScriptContent"]
+    def values = ["getPropertiesFilePath", "getScriptFilePath", "getScriptContent", "getGroovyScriptContent"]
             .findAll { info.respondsTo(it) }
             .collect { info."${it}"() }
+    values << propertiesContent
     if (info.respondsTo("getSecureGroovyScript")) values << info.getSecureGroovyScript()?.getScript()
     return values.every { !(it?.toString()?.trim()) }
 }
@@ -339,13 +415,13 @@ def revertJob(job, boolean dryRun, List steps, Result restoreRunIf, Map snapshot
         def kept       = lines.findAll { it.trim() != envLine }
         if (kept.size() != lines.size()) {
             def newContent = kept.join("\n").replaceAll(/\s+$/, "")
-            log("  ➖ [3] Removing '${envLine}' from EnvInject Properties Content.")
+            // Decided from the projected content, so the dry run reports it too.
+            def leftEmpty  = envInjectIsEmpty(info, newContent)
+            log("  ➖ [3] Removing '${envLine}' from EnvInject Properties Content" +
+                    (leftEmpty ? "; nothing else is set, so removing the EnvInject section too." : "."))
             if (!dryRun) {
                 setEnvInjectContent(info, newContent)
-                if (envInjectIsEmpty(info)) {
-                    log("  ➖ [3] The EnvInject section is now empty: removing it.")
-                    wrappers.remove(envWrapper)
-                }
+                if (leftEmpty) wrappers.remove(envWrapper)
             }
             changed = true
         } else {
@@ -480,8 +556,11 @@ if (unknownSteps) {
     println "❌ Unknown step(s) in REVERT_STEPS: ${unknownSteps}. Use \"1\", \"2\", \"3\", \"4\", \"4b\", \"5\", \"6\", \"7\", \"8\"."
     return
 }
-if ("8" in REVERT_STEPS.collect { it.toString() } && (!OLD_SNAPSHOT_REPO_URL?.trim() || !NEW_SNAPSHOT_REPO_URLS.any { it?.toString()?.trim() })) {
-    println "❌ OLD_SNAPSHOT_REPO_URL and NEW_SNAPSHOT_REPO_URLS must both be set for step 8. Nothing changed."
+// A blank entry would match a deploy step that has no URL at all, so every entry must be set.
+if ("8" in REVERT_STEPS.collect { it.toString() } &&
+        (!OLD_SNAPSHOT_REPO_URL?.trim() || !(NEW_SNAPSHOT_REPO_URLS instanceof Collection) ||
+         NEW_SNAPSHOT_REPO_URLS.isEmpty() || NEW_SNAPSHOT_REPO_URLS.any { !it?.toString()?.trim() })) {
+    println "❌ OLD_SNAPSHOT_REPO_URL and NEW_SNAPSHOT_REPO_URLS (a list with no empty entries) must both be set for step 8. Nothing changed."
     return
 }
 def steps = REVERT_STEPS.collect { it.toString() }
@@ -513,6 +592,11 @@ if (MODE == "single") {
 
 } else if (MODE == "folder") {
     def found = collectFolderJobs(FOLDER_PATHS, buildJobs(), isFolder)
+    if (found.invalid) {
+        println "❌ FOLDER_PATHS has an entry that is empty or only \"/\": ${found.invalid.collect { "'${it}'" }.join(', ')}."
+        println "   Remove it, or use MODE = \"all\" to revert every job. Nothing changed."
+        return
+    }
     if (found.folders.isEmpty()) {
         println "❌ FOLDER_PATHS is empty. List at least one folder, e.g. [\"my-folder\"], or use MODE = \"all\"."
         return
@@ -573,6 +657,7 @@ int unchangedCount = 0
 int notReleaseCount = 0
 int disabledSkipped = 0
 int errorCount     = 0
+int saveFailCount  = 0   // errors raised by the save itself: the job may already be saved
 def revertedByFolder = [:].withDefault { 0 }   // top-level folder → jobs reverted
 
 jobsToProcess.each { job ->
@@ -615,11 +700,14 @@ jobsToProcess.each { job ->
     // Save each job once, at the end, so a failure partway through never
     // leaves it half-reverted on disk.
     def bulk = DRY_RUN ? null : new BulkChange(job)
+    boolean saving = false
     try {
         if (revertJob(job, DRY_RUN, steps, RESTORE_RUN_POST_STEPS_IF,
                       [oldUrl: OLD_SNAPSHOT_REPO_URL, newUrls: NEW_SNAPSHOT_REPO_URLS], log)) {
             if (!DRY_RUN) {
+                saving = true
                 bulk.commit()
+                saving = false
                 log("  💾 Reverted and saved.")
             } else {
                 log("  📝 [DRY-RUN] Would be reverted.")
@@ -640,12 +728,22 @@ jobsToProcess.each { job ->
         if (!DRY_RUN) {
             // The edits made before the failure are still in memory: drop them.
             bulk.abort()
+            if (saving) {
+                // Jenkins writes config.xml before the rest of save(), so an error
+                // raised by the save does not mean nothing was written.
+                saveFailCount++
+                log("  ⚠️  The save itself failed, after Jenkins may already have written the job's config.xml.")
+                log("     The revert may be saved. Check the job's configuration.")
+            }
             try {
                 job.doReload()
-                log("  ↩️  Nothing saved: the job was reloaded from disk, unchanged by this run.")
+                log(saving ? "  ↩️  The job was reloaded from disk: it now holds whatever the save wrote."
+                           : "  ↩️  Nothing saved: the job was reloaded from disk, unchanged by this run.")
             } catch (Exception reloadError) {
-                log("  ⚠️  Nothing saved, but reloading the job failed (${reloadError.getClass().simpleName}: ${reloadError.getMessage()}).")
-                log("     Until Jenkins reloads it, its in-memory config may hold some of this run's edits.")
+                log("  ⚠️  ${saving ? 'The save outcome is unknown' : 'Nothing saved'}, but reloading the job failed (${reloadError.getClass().simpleName}: ${reloadError.getMessage()}).")
+                log("     Its in-memory config may hold this run's edits while the file on disk does not, and a re-run")
+                log("     would then find nothing to revert. Reload it, with Jenkins.get().getItemByFullName('${job.fullName}').doReload()")
+                log("     in the Script Console or by restarting Jenkins, and check its Goals and Options before running again.")
             }
         }
         flush()
@@ -666,6 +764,9 @@ if (revertedByFolder) {
 }
 if (errorCount > 0) {
     println "⚠️  ${errorCount} job(s) failed — see ❌ lines above for details."
+    if (saveFailCount > 0) {
+        println "⚠️  ${saveFailCount} of them failed while saving: their revert may already be saved. Check those jobs."
+    }
 }
 if (DRY_RUN) {
     println "⚠️  DRY_RUN=true — no changes were written. Set DRY_RUN=false to apply."

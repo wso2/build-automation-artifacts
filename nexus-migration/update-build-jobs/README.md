@@ -87,7 +87,9 @@ Set `DRY_RUN = true` to preview all changes that _would_ be made without writing
 
 - Jobs under `EXCLUDED_FOLDERS` are skipped by prefix match on the full job name.
 - Disabled jobs are skipped and left untouched, and counted separately in the summary. List mode marks them `[disabled]` and leaves them out of the "would update" count. Set `SKIP_DISABLED_JOBS = false` to update them too.
-- With `DRY_RUN = false`, each job's changes are saved together, once, after all steps succeed. If a step fails, nothing is saved for that job and it is reloaded from disk, so a job is never left half-updated. Fix the cause and re-run; jobs that are already done show ✅ and are not changed.
+- With `DRY_RUN = false`, each job's changes are saved together, once, after all steps succeed. If a step fails before the save, nothing is saved for that job and it is reloaded from disk, so it is not left half-updated. Fix the cause and re-run; jobs that are already done show ✅ and are not changed.
+- If the save itself fails, the changes may already be on disk: Jenkins writes the job's `config.xml` before the rest of the save. The script says so for that job, and the summary counts these jobs; check their configuration.
+- Run the script while no builds of the selected jobs are running. A running build can save its job on its own, and that save writes whatever the script has changed so far. If a later step then fails, those partial changes stay; re-running the script completes them.
 - The summary counts skipped jobs (no change needed, excluded, or not an M2 Release job) and errors (including jobs that cannot see the settings file) separately.
 
 ## Reverting
@@ -142,7 +144,8 @@ To keep some changes, remove their steps from `REVERT_STEPS`. For example, drop 
 The revert script uses the same safety measures as the update:
 
 - It defaults to `DRY_RUN = true`.
-- Each job is saved once, after every step succeeds. A job that fails partway is reloaded from disk and left unchanged.
+- Each job is saved once, after every step succeeds. A job that fails before the save is reloaded from disk and left unchanged. If the save itself fails, the revert may already be on disk; the script says so for that job, so check its configuration.
+- Run the revert while no builds of the selected jobs are running. A running build can save its job on its own, and that save writes whatever has been reverted so far. If a later step then fails, those partial changes stay; re-running the revert completes them, because the steps already done no longer match.
 - Running it again changes nothing.
 
 The summary shows how many jobs were (or would be) reverted in each top-level folder.
