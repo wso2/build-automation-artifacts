@@ -187,105 +187,237 @@ def sameRepoUrl(String a, String b) {
 }
 // --- END repoUrls ---
 
-// --- BEGIN removeFromDarguments (unit-tested on its own) ---
+// --- BEGIN goalsArgs (unit-tested on its own; identical in both scripts) ---
 /**
- * Where the first -Darguments option is in the goals, or null when there is none:
- * [start, end, quote, inner]. A value in "..." or '...' ends at its closing quote,
- * and inner is the text between the quotes. Any other value ends at the first
- * whitespace outside quotes, the way Jenkins splits the goals into arguments, so
- * -Darguments=-Dx="a b" is one option; quote is then "" and inner is the raw value.
+ * Split release goals into arguments exactly as Jenkins does for a Maven job
+ * (hudson.Util.tokenize, that is hudson.util.QuotedStringTokenizer):
+ *   - space, tab, newline, carriage return and form feed separate arguments;
+ *   - "..." and '...' group text, also in the middle of an argument, and the
+ *     quotes are dropped;
+ *   - a backslash escapes the next character, outside quotes too, except as an
+ *     argument's first character. It is dropped before \ " ' or a space and kept
+ *     before anything else; one left at the very end is dropped.
+ * Returns one map per argument:
+ *   start, end: its raw text is goals.substring(start, end)
+ *   text      : the argument as Maven receives it
+ *   pos, escBy: for text's k-th character, its index in the goals, and the index
+ *               of the backslash that escapes it (-1 for none)
+ *   quotes    : [open, close] goals indexes of its quoted parts; close is -1 when
+ *               the goals end inside the quotes
+ *   dangling  : true when it ends with a backslash that escapes nothing
  */
-def findDarguments(String goals) {
-    def m = (goals =~ /-Darguments\s*=\s*/)
-    if (!m.find()) return null
-    int start = m.start()
-    int i = m.end()
-    def first = i < goals.length() ? goals.substring(i, i + 1) : ""
-    if (first == '"' || first == "'") {
-        int close = goals.indexOf(first, i + 1)
-        if (close >= 0) return [start: start, end: close + 1, quote: first, inner: goals.substring(i + 1, close)]
+def scanGoals(String goals) {
+    String delims    = " \t\n\r\f"
+    String escapable = "\\\"' "
+    def args = []
+    def arg  = null
+    int state = 0          // 0 between arguments, 1 in one, 2 inside '...', 3 inside "..."
+    boolean escape = false
+    boolean started = false
+    int open = -1
+    def add = { String ch, int p, int by -> arg.chars.append(ch); arg.pos << p; arg.escBy << by }
+    for (int i = 0; i < goals.length(); i++) {
+        String c = goals.substring(i, i + 1)
+        if (state == 0) {
+            if (delims.contains(c)) continue
+            arg = [start: i, end: goals.length(), chars: new StringBuilder(), pos: [], escBy: [], quotes: [], dangling: false]
+            args << arg
+            if (c == "'" || c == '"') {
+                open = i; state = c == "'" ? 2 : 3; started = false
+            } else {
+                add(c, i, -1); state = 1; started = true
+            }
+            continue
+        }
+        started = true
+        if (escape) {
+            escape = false
+            if (escapable.contains(c)) {
+                add(c, i, i - 1)
+            } else {
+                add("\\", i - 1, -1); add(c, i, -1)
+            }
+        } else if (state == 1 && delims.contains(c)) {
+            arg.end = i; state = 0
+        } else if (state == 1 && (c == "'" || c == '"')) {
+            open = i; state = c == "'" ? 2 : 3
+        } else if (state > 1 && c == (state == 2 ? "'" : '"')) {
+            arg.quotes << [open, i]; state = 1
+        } else if (c == "\\") {
+            escape = true
+        } else {
+            add(c, i, -1)
+        }
     }
-    String open = null
-    int j = i
-    while (j < goals.length()) {
-        def c = goals.substring(j, j + 1)
-        if (open != null) { if (c == open) open = null }
-        else if (c == '"' || c == "'") open = c
-        else if (Character.isWhitespace(c.charAt(0))) break
-        j++
+    if (state != 0) {
+        if (!started) {
+            args.remove(args.size() - 1)     // a lone opening quote at the very end
+        } else {
+            if (state > 1) arg.quotes << [open, -1]
+            arg.dangling = escape
+        }
     }
-    return [start: start, end: j, quote: "", inner: goals.substring(i, j)]
+    args.each { it.text = it.chars.toString(); it.remove("chars") }
+    return args
 }
 
 /**
- * `s` without `flag` where it stands as a whole argument outside quotes, together
- * with the whitespace before it. A flag inside another option's quoted value,
- * such as -Dlabel="a -Dmaven.deploy.skip=true b", is kept.
+ * Where `flag` stands as a word of its own in a -Darguments value. The release
+ * plugin splits the value at whitespace and keeps "..." and '...' together, so a
+ * flag inside quotes that close is part of another word. Returns [from, to) ranges
+ * of the value to delete: each such flag with the one whitespace character before
+ * it, the space step 4 adds, or with the whitespace after it when it comes first.
  */
-def dropToken(String s, String flag) {
-    def out = new StringBuilder()
+def flagSpans(String value, String flag) {
+    def spans = []
     String open = null
     int i = 0
-    while (i < s.length()) {
-        if (open == null && s.startsWith(flag, i) &&
-                (i == 0 || Character.isWhitespace(s.charAt(i - 1))) &&
-                (i + flag.length() == s.length() || Character.isWhitespace(s.charAt(i + flag.length())))) {
-            int k = out.length()
-            while (k > 0 && Character.isWhitespace(out.charAt(k - 1))) k--
-            out.setLength(k)
-            i += flag.length()
+    while (i < value.length()) {
+        String c = value.substring(i, i + 1)
+        if (open != null) {
+            if (c == open) open = null
+            i++
             continue
         }
-        def c = s.substring(i, i + 1)
-        if (open != null) { if (c == open) open = null }
-        else if (c == '"' || c == "'") open = c
-        out.append(c)
+        if ((c == '"' || c == "'") && value.indexOf(c, i + 1) >= 0) {
+            open = c
+            i++
+            continue
+        }
+        int e = i + flag.length()
+        if (value.startsWith(flag, i) &&
+                (i == 0 || Character.isWhitespace(value.charAt(i - 1))) &&
+                (e == value.length() || Character.isWhitespace(value.charAt(e)))) {
+            int from = i, to = e
+            if (i > 0) {
+                from = i - 1
+            } else {
+                while (to < value.length() && Character.isWhitespace(value.charAt(to))) to++
+            }
+            spans << [from, to]
+            i = e
+            continue
+        }
+        i++
+    }
+    return spans
+}
+
+/** An argument written so that scanGoals gives back exactly `text`. */
+def quoteArg(String text) {
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+}
+
+/**
+ * The goals rebuilt from scanGoals' arguments: `replaced` maps an argument's index
+ * to its new raw text, or to null to remove it with the whitespace before it
+ * (after it, for the first argument). Everything else is kept as it is.
+ */
+def rebuildGoals(String goals, List args, Map replaced) {
+    def removed = new boolean[goals.length()]
+    replaced.each { n, raw ->
+        if (raw != null) return
+        def a = args[n]
+        int from = n > 0 ? args[n - 1].end : a.start
+        int to   = n > 0 ? a.end : (n + 1 < args.size() ? args[n + 1].start : goals.length())
+        for (int i = from; i < to; i++) removed[i] = true
+    }
+    def out = new StringBuilder()
+    int i = 0
+    while (i < goals.length()) {
+        int n = args.findIndexOf { it.start == i }
+        if (n >= 0 && replaced[n] != null) {
+            out.append(replaced[n])
+            i = args[n].end
+            continue
+        }
+        if (!removed[i]) out.append(goals.charAt(i))
         i++
     }
     return out.toString()
 }
 
 /**
+ * rebuildGoals, checked: the result must split into exactly the intended
+ * arguments, with texts[n] as the new text of each replaced argument. An edited
+ * argument that would split differently is written fully quoted instead. If even
+ * that fails, an IllegalStateException is thrown and the job is left unchanged.
+ */
+def applyArgs(String goals, List args, Map replaced, Map texts) {
+    def want = []
+    args.eachWithIndex { a, n ->
+        if (!replaced.containsKey(n)) want << a.text
+        else if (replaced[n] != null) want << texts[n]
+    }
+    def result = rebuildGoals(goals, args, replaced)
+    if (scanGoals(result)*.text == want) return result
+    def quoted = [:]
+    replaced.each { n, raw -> quoted[n] = raw == null ? null : quoteArg(texts[n] as String) }
+    result = rebuildGoals(goals, args, quoted)
+    if (scanGoals(result)*.text == want) return result
+    throw new IllegalStateException("Cannot change the release goals so that Jenkins splits them as intended; change them by hand: ${goals}")
+}
+// --- END goalsArgs ---
+
+// --- BEGIN removeFromDarguments (unit-tested on its own) ---
+/**
  * Release goals without `flag`: the reverse of update-build-jobs.groovy's step 4.
+ * The goals are read the way Jenkins splits them (scanGoals).
  *
- * The flag is removed from the -Darguments value. A value left empty is removed
- * whole, as when step 4 appended -Darguments="flag" to goals that had none. In an
- * unquoted value that contains quotes, the flag is removed from where step 4 puts
- * it: inside the last quoted part, or as a quoted part of its own at the end. The
- * flag is also removed where it stands on its own in the goals, outside quotes:
- * an earlier version of step 4 put it there after an unquoted -Darguments value.
- * Returns the goals unchanged when the flag is not there.
+ * The flag is removed where it is a word of a -Darguments value (flagSpans), in
+ * every -Darguments argument so a second run finds nothing left, with the
+ * backslashes that escape what is removed and any quotes left around nothing. A value left empty is removed whole, as when step 4
+ * appended -Darguments="flag" to goals that had none. An argument that is
+ * exactly the flag is removed too: an earlier version of step 4 put it after an
+ * unquoted -Darguments value. A flag inside another option's quoted value, such
+ * as -Dlabel="a -Dmaven.deploy.skip=true b", is kept. Returns the goals
+ * unchanged when the flag is not there.
  *
- * Edited by position, not with replaceFirst, so "$" in the goals (for example
- * -Dgpg.passphrase=$GPG_PASSPHRASE) is kept as is.
+ * The result is checked with scanGoals (applyArgs), so the other arguments never
+ * change, and "$" in the goals (for example -Dgpg.passphrase=$GPG_PASSPHRASE)
+ * is kept as it is.
  */
 def removeFromDarguments(String goals, String flag) {
     goals = goals ?: ""
-    def d = findDarguments(goals)
-    if (d == null) {
-        def without = dropToken(goals, flag)
-        return without == goals ? goals : without.trim()
+    String prefix = "-Darguments="
+    def args     = scanGoals(goals)
+    def replaced = [:]
+    def texts    = [:]
+    args.eachWithIndex { a, k -> if (a.text == flag) replaced[k] = null }
+    args.eachWithIndex { d, n ->
+        if (!d.text.startsWith(prefix)) return
+        def spans = flagSpans(d.text.substring(prefix.length()), flag)
+        if (spans) {
+            def cut = new boolean[d.text.length()]
+            spans.each { s -> for (int k = s[0]; k < s[1]; k++) cut[prefix.length() + k] = true }
+            def kept = new StringBuilder()
+            for (int k = 0; k < d.text.length(); k++) if (!cut[k]) kept.append(d.text.charAt(k))
+            if (!kept.substring(prefix.length()).trim()) {
+                replaced[n] = null
+            } else {
+                def gone = new boolean[goals.length()]
+                for (int k = 0; k < d.text.length(); k++) {
+                    if (!cut[k]) continue
+                    gone[d.pos[k]] = true
+                    if (d.escBy[k] >= 0) gone[d.escBy[k]] = true
+                }
+                d.quotes.each { q ->
+                    if (q[1] < 0) return
+                    def inside = (0..<d.text.length()).findAll { d.pos[it] > q[0] && d.pos[it] < q[1] }
+                    if (inside && inside.every { cut[it] }) {
+                        gone[q[0]] = true
+                        gone[q[1]] = true
+                    }
+                }
+                def raw = new StringBuilder()
+                for (int i = d.start; i < d.end; i++) if (!gone[i]) raw.append(goals.charAt(i))
+                replaced[n] = raw.toString()
+                texts[n] = kept.toString()
+            }
+        }
     }
-    def left  = goals.substring(0, d.start)
-    def right = goals.substring(d.end)
-    String inner = d.inner
-    String newInner = inner
-    if (!d.quote && (inner.contains('"') || inner.contains("'"))) {
-        def f = java.util.regex.Pattern.quote(flag)
-        def own = (inner =~ /(["'])\s+${f}\1$/)          // ..." flag"  (added as a part of its own)
-        def last = (inner =~ /\s+${f}(?=["']$)/)           // ...flag"    (inside the last quoted part)
-        if (own.find()) newInner = inner.substring(0, own.start())
-        else if (last.find()) newInner = inner.substring(0, last.start()) + inner.substring(last.end())
-    }
-    newInner = dropToken(newInner, flag)
-
-    def newLeft  = dropToken(left, flag)
-    def newRight = dropToken(right, flag)
-    if (newLeft == left && newRight == right && newInner == inner) return goals
-
-    newInner = newInner.trim()
-    def block = newInner ? "-Darguments=${d.quote}${newInner}${d.quote}".toString() : ""
-    return [newLeft.replaceAll(/\s+$/, ""), block, newRight.replaceAll(/^\s+/, "")].findAll { it }.join(" ")
+    if (!replaced) return goals
+    return applyArgs(goals, args, replaced, texts)
 }
 // --- END removeFromDarguments ---
 
