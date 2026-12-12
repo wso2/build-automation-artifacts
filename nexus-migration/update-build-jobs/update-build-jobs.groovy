@@ -21,6 +21,7 @@
 import jenkins.model.*
 import hudson.model.*
 import hudson.util.DescribableList
+import hudson.BulkChange
 import org.jvnet.hudson.plugins.m2release.*
 
 // Credentials Binding plugin
@@ -48,16 +49,22 @@ import org.jenkinsci.plugins.managedscripts.ScriptBuildStep
 // === CONFIGURATION — edit these before running           ===
 // ============================================================
 
-// Mode: "single" to update one job, "folder" to update all
-//       Maven-Release jobs inside a Jenkins folder (by full path).
+// Mode: "single" to update one job, "folder" to update all Maven-Release jobs
+//       inside the folders in FOLDER_PATHS, "list" to preview the jobs under
+//       FOLDER_PATHS without changing anything (or, with FOLDER_PATHS = [],
+//       every job and every folder that holds release jobs).
 def MODE = "folder"   // "single" | "folder" | "list"
 
 // Full job path for single-job mode  (e.g. "my-folder/my-job")
 def SINGLE_JOB_NAME = "test-jobs/maven-tester-support"
 
-// Jenkins folder path for folder mode  (e.g. "my-folder")
+// Jenkins folder paths for folder and list modes  (e.g. ["my-folder", "other-folder/sub"])
 // Every direct or nested child that has an M2ReleaseBuildWrapper will be updated.
-def FOLDER_PATH = "test-jobs/test"
+// Each job is processed once, even when listed folders overlap. If any path is
+// not a folder, the script stops before changing anything.
+def FOLDER_PATHS = [
+    "test-jobs/test",
+]
 
 // Folders whose jobs must never be touched (prefix match on full job name)
 def EXCLUDED_FOLDERS = ["iam-cloud"]
@@ -161,6 +168,71 @@ def normalizeFileBinding(List fileLists, String fileId, String variable, boolean
     return actions
 }
 // --- END normalizeFileBinding ---
+
+// --- BEGIN collectFolderJobs (unit-tested on its own) ---
+/**
+ * Resolve the folder-mode paths and collect the jobs under them.
+ *
+ * folderPaths may be a list or a single string. Paths are trimmed, stripped of
+ * leading and trailing "/", and de-duplicated. A path inside another listed path
+ * is not walked again: its jobs come with the outer folder.
+ * isFolder(path) says whether a path names a Jenkins folder; allJobs are the
+ * candidate jobs (anything with a fullName).
+ *
+ * Returns a map:
+ *   folders: the cleaned paths, in the order given
+ *   missing: paths that are not folders
+ *   nested : path → the listed folder that already contains it
+ *   counts : path → number of jobs found under it (outer folders only)
+ *   jobs   : the jobs, each once, grouped by folder in the order given
+ */
+def collectFolderJobs(folderPaths, List allJobs, Closure isFolder) {
+    def given   = folderPaths instanceof Collection ? folderPaths : [folderPaths]
+    def folders = given.collect { it == null ? "" : it.toString().trim().replaceAll(/^\/+|\/+$/, "") }
+                       .findAll { it }.unique()
+    def missing = folders.findAll { !isFolder(it) }
+    def nested  = [:]
+    folders.each { path ->
+        def outer = folders.find { it != path && path.startsWith(it + "/") }
+        if (outer) nested[path] = outer
+    }
+    def seen   = new HashSet()
+    def counts = [:]
+    def jobs   = []
+    folders.findAll { !nested.containsKey(it) }.each { path ->
+        def found = allJobs.findAll { it.fullName.startsWith(path + "/") && seen.add(it.fullName) }
+        counts[path] = found.size()
+        jobs.addAll(found)
+    }
+    return [folders: folders, missing: missing, nested: nested, counts: counts, jobs: jobs]
+}
+// --- END collectFolderJobs ---
+
+// --- BEGIN addToDarguments (unit-tested on its own) ---
+/**
+ * Release goals with `flag` added inside -Darguments, which the release plugin
+ * passes on to the forked release:perform build. Returns the goals unchanged
+ * when the flag is already there, and appends -Darguments="flag" when the goals
+ * have no -Darguments. An unquoted -Darguments value is quoted, because it
+ * cannot hold a second argument otherwise.
+ *
+ * The new text is spliced in by position, not with replaceFirst: replaceFirst
+ * reads a "$" in the goals (for example -Dgpg.passphrase=$GPG_PASSPHRASE) as a
+ * group reference and throws "Illegal group reference".
+ */
+def addToDarguments(String goals, String flag) {
+    goals = goals ?: ""
+    def matcher = (goals =~ /-Darguments\s*=\s*(["'])(.*?)\1|-Darguments\s*=\s*(\S+)/)
+    if (!matcher.find()) {
+        return "${goals} -Darguments=\"${flag}\"".toString().trim()
+    }
+    def inner = matcher.group(2) ?: matcher.group(3) ?: ""
+    if (inner.contains(flag)) return goals
+    def quote    = matcher.group(1) ?: (inner.contains('"') ? "'" : '"')
+    def newInner = inner ? "${inner} ${flag}" : flag
+    return (goals.substring(0, matcher.start()) + "-Darguments=${quote}${newInner}${quote}" + goals.substring(matcher.end())).toString()
+}
+// --- END addToDarguments ---
 
 /**
  * Apply the configuration steps to a single Maven job.
@@ -317,29 +389,17 @@ def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf)
         println "       Declared fields: ${allFields.sort()}"
     } else {
         releaseGoalsField.setAccessible(true)
-        def goals = (releaseGoalsField.get(m2Release) ?: "") as String
+        def goals    = (releaseGoalsField.get(m2Release) ?: "") as String
+        def newGoals = addToDarguments(goals, skipFlag)
 
-        def matcher = (goals =~ /-Darguments\s*=\s*(["'])(.*?)\1|-Darguments\s*=\s*(\S+)/)
-        if (matcher.find()) {
-            def quote     = matcher.group(1) ?: ""
-            def innerArgs = matcher.group(2) ?: matcher.group(3) ?: ""
-            if (innerArgs.contains(skipFlag)) {
-                println "  ✅ [4] '${skipFlag}' already present in -Darguments."
-            } else {
-                def newInner = innerArgs ? "${innerArgs} ${skipFlag}" : skipFlag
-                def newDargs = quote ? "-Darguments=${quote}${newInner}${quote}" : "-Darguments=${newInner}"
-                def newGoals = goals.replaceFirst(/-Darguments\s*=\s*(["'])(.*?)\1|-Darguments\s*=\s*(\S+)/, newDargs)
-                println "  🛠️  [4] Updating -Darguments in Goals and Options:"
-                println "       Old: ${goals}"
-                println "       New: ${newGoals}"
-                if (!dryRun) {
-                    releaseGoalsField.set(m2Release, newGoals)
-                }
-                changed = true
-            }
+        if (newGoals == goals) {
+            println "  ✅ [4] '${skipFlag}' already present in -Darguments."
         } else {
-            def newGoals = "${goals} -Darguments=\"${skipFlag}\"".trim()
-            println "  ➕ [4] No -Darguments found. Appending to Goals and Options:"
+            if ((goals =~ /-Darguments\s*=/).find()) {
+                println "  🛠️  [4] Updating -Darguments in Goals and Options:"
+            } else {
+                println "  ➕ [4] No -Darguments found. Appending to Goals and Options:"
+            }
             println "       Old: ${goals}"
             println "       New: ${newGoals}"
             if (!dryRun) {
@@ -508,6 +568,42 @@ def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf)
 def jenkins = Jenkins.get()
 
 def jobsToProcess = []
+def folderReport  = []   // header lines describing the folders in folder mode
+
+// All build jobs, excluding MavenModule sub-modules (they are not top-level
+// jobs and have no getBuildWrappersList).
+def buildJobs = { jenkins.getAllItems(hudson.model.AbstractProject).findAll { !(it instanceof hudson.maven.MavenModule) } }
+
+def isFolder = { String path -> jenkins.getItemByFullName(path) instanceof AbstractFolder }
+
+// Why a FOLDER_PATHS entry is unusable, with folders of a similar name
+// (paths are case-sensitive).
+def describeBadFolder = { String path ->
+    def item = jenkins.getItemByFullName(path)
+    def msg  = item == null ? "Folder not found: '${path}'" : "'${path}' is not a folder (type: ${item.getClass().simpleName})"
+    def name = path.tokenize("/").last().toLowerCase()
+    def similar = jenkins.getAllItems(AbstractFolder)*.fullName.findAll {
+        it != path && (it.toLowerCase() == path.toLowerCase() || it.tokenize("/").last().toLowerCase() == name)
+    }
+    if (similar) msg += " — did you mean ${similar.collect { "'${it}'" }.join(", ")}?"
+    return msg.toString()
+}
+
+// true or false, or null when the job type has no build wrappers.
+def hasM2Release = { job ->
+    try {
+        return job.getBuildWrappersList().any { it instanceof M2ReleaseBuildWrapper }
+    } catch (e) {
+        return null
+    }
+}
+
+def jobLine = { job ->
+    def release = hasM2Release(job)
+    def marker  = release == null ? " [unsupported]" : release ? " [M2Release]" : ""
+    if (isExcluded(job, EXCLUDED_FOLDERS)) marker += " [excluded]"
+    return "  ${job.getFullName()}  (${job.getClass().simpleName})${marker}".toString()
+}
 
 if (MODE == "single") {
     def job = jenkins.getItemByFullName(SINGLE_JOB_NAME)
@@ -521,7 +617,7 @@ if (MODE == "single") {
                 println "   Candidate: '${candidate.getFullName()}'"
             }
         }
-        println "   Run MODE=\"list\" to print all available job paths."
+        println "   Run MODE=\"list\" with FOLDER_PATHS = [] to print all available job paths."
         return
     }
     if (!(job instanceof hudson.model.AbstractProject)) {
@@ -531,40 +627,124 @@ if (MODE == "single") {
     jobsToProcess << job
 
 } else if (MODE == "folder") {
-    def folder = jenkins.getItemByFullName(FOLDER_PATH)
-    if (folder == null) {
-        println "❌ Folder not found: '${FOLDER_PATH}'"
-        println "   Run MODE=\"list\" to print all available job paths."
+    def found = collectFolderJobs(FOLDER_PATHS, buildJobs(), isFolder)
+
+    if (found.folders.isEmpty()) {
+        println "❌ FOLDER_PATHS is empty. List at least one folder, e.g. [\"my-folder\"]."
         return
     }
-    // Collect all AbstractProject descendants inside the folder,
-    // excluding MavenModule sub-modules (they have no getBuildWrappersList)
-    jenkins.getAllItems(hudson.model.AbstractProject).each { job ->
-        if (job instanceof hudson.maven.MavenModule) return
-        if (job.getFullName().startsWith(FOLDER_PATH + "/")) {
-            jobsToProcess << job
+    // Stop on any bad path: a typo would otherwise leave that folder's jobs
+    // silently unprocessed.
+    if (found.missing) {
+        found.missing.each { println "❌ ${describeBadFolder(it)}" }
+        println "   Folder paths are case-sensitive. Nothing changed."
+        println "   Run MODE=\"list\" with FOLDER_PATHS = [] to print every folder that holds release jobs."
+        return
+    }
+
+    found.folders.each { path ->
+        if (found.nested.containsKey(path)) {
+            folderReport << "  ${path}  — inside '${found.nested[path]}', its jobs are already included".toString()
+        } else if (found.counts[path] == 0) {
+            folderReport << "  ${path}  — ⚠️ no build jobs".toString()
+        } else if (EXCLUDED_FOLDERS.any { path == it || path.startsWith(it + "/") }) {
+            folderReport << "  ${path}  — ${found.counts[path]} job(s), all skipped: covered by EXCLUDED_FOLDERS".toString()
+        } else {
+            folderReport << "  ${path}  — ${found.counts[path]} job(s)".toString()
         }
     }
+    jobsToProcess.addAll(found.jobs)
     if (jobsToProcess.isEmpty()) {
-        println "⚠️  No build jobs found under folder '${FOLDER_PATH}'."
-        println "   Run MODE=\"list\" to see all available job paths."
+        println "⚠️  No build jobs found under:"
+        folderReport.each { println it }
+        println "   Run MODE=\"list\" to see the jobs under FOLDER_PATHS."
         return
     }
 
 } else if (MODE == "list") {
-    // ── Diagnostic mode ──────────────────────────────────────────────
-    // Prints all job full names so you can copy the exact path needed
-    // for SINGLE_JOB_NAME or FOLDER_PATH.
+    // ── Diagnostic mode: changes nothing ─────────────────────────────
+    // With folders in FOLDER_PATHS: lists the jobs under each of them, the
+    // same jobs MODE="folder" would process, and flags paths that are not
+    // folders. With FOLDER_PATHS = []: lists every job (paths for
+    // SINGLE_JOB_NAME), then every folder that holds release jobs (paths
+    // for FOLDER_PATHS).
+    def allJobs = buildJobs()
+    def found   = collectFolderJobs(FOLDER_PATHS, allJobs, isFolder)
+
+    if (found.folders) {
+        println "Jobs under FOLDER_PATHS (what MODE=\"folder\" would process):"
+        int total = 0, releases = 0, excluded = 0, toCheck = 0
+        found.folders.each { path ->
+            println ""
+            if (path in found.missing) {
+                println "❌ ${describeBadFolder(path)}"
+            } else if (found.nested.containsKey(path)) {
+                println "📁 ${path}  — inside '${found.nested[path]}', its jobs are listed there"
+            } else {
+                def jobs = found.jobs.findAll { it.getFullName().startsWith(path + "/") }
+                def rel  = jobs.count { hasM2Release(it) }
+                def exc  = jobs.count { isExcluded(it, EXCLUDED_FOLDERS) }
+                println "📁 ${path}  — ${jobs.size()} job(s): ${rel} M2Release, ${exc} excluded"
+                if (jobs.isEmpty()) println "  ⚠️ no build jobs"
+                jobs.each { println jobLine(it) }
+                total    += jobs.size()
+                releases += rel
+                excluded += exc
+                toCheck  += jobs.count { hasM2Release(it) && !isExcluded(it, EXCLUDED_FOLDERS) }
+            }
+        }
+        println ""
+        println "Total: ${total} job(s): ${releases} M2Release, ${excluded} excluded."
+        if (found.missing) {
+            println "❌ ${found.missing.size()} path(s) in FOLDER_PATHS are not folders: MODE=\"folder\" stops until they are fixed."
+            println "   Set FOLDER_PATHS = [] and run again to list every folder that holds release jobs."
+        } else {
+            println "MODE=\"folder\" would update the ${toCheck} M2Release job(s) that are not excluded."
+        }
+        return
+    }
+
+    def folderCounts = [:]   // folder full name → [jobs: n, release: n]
+    jenkins.getAllItems(AbstractFolder).each { folderCounts[it.fullName] = [jobs: 0, release: 0] }
+
     println "All jobs visible to this script:"
-    jenkins.getAllItems(hudson.model.AbstractProject).each { job ->
-        // Skip MavenModule sub-modules — they are not top-level jobs and
-        // do not have getBuildWrappersList()
-        if (job instanceof hudson.maven.MavenModule) return
-        def marker = ""
-        try {
-            marker = job.getBuildWrappersList().any { it instanceof M2ReleaseBuildWrapper } ? " [M2Release]" : ""
-        } catch (e) { marker = " [unsupported]" }
-        println "  ${job.getFullName()}  (${job.getClass().simpleName})${marker}"
+    allJobs.each { job ->
+        println jobLine(job)
+
+        // Count the job in every folder above it.
+        def isRelease = hasM2Release(job)
+        def parts = job.getFullName().tokenize("/")
+        for (int i = 1; i < parts.size(); i++) {
+            def counts = folderCounts[parts[0..<i].join("/")]
+            if (counts == null) continue
+            counts.jobs++
+            if (isRelease) counts.release++
+        }
+    }
+
+    def releaseFolders = folderCounts.findAll { it.value.release > 0 }.sort { it.key }
+    def isExcludedFolder = { String path -> EXCLUDED_FOLDERS.any { path == it || path.startsWith(it + "/") } }
+    println ""
+    if (releaseFolders) {
+        println "Folders that hold M2Release jobs (paths for FOLDER_PATHS):"
+        releaseFolders.each { path, counts ->
+            def marker = isExcludedFolder(path) ? " [excluded]" : ""
+            println "  ${path}  (${counts.release} M2Release of ${counts.jobs} job(s), nested folders included)${marker}"
+        }
+
+        // A folder inside another listed folder is already covered by it.
+        def outermost = releaseFolders.keySet().findAll { path ->
+            !releaseFolders.keySet().any { path.startsWith(it + "/") }
+        }
+        def toPaste = outermost.findAll { !isExcludedFolder(it) }
+        println ""
+        println "To update all of them, paste this into the script (outermost folders only,"
+        println "EXCLUDED_FOLDERS left out), then remove the ones you do not want:"
+        println "def FOLDER_PATHS = ["
+        toPaste.each { println "    \"${it}\"," }
+        println "]"
+    } else {
+        println "No folder holds an M2Release job."
     }
     return
 
@@ -591,6 +771,10 @@ println "=" * 70
 println "Mode         : ${MODE}"
 println "Dry-run      : ${DRY_RUN}"
 println "Settings file: ${SETTINGS_FILE_ID} (${settingsFileHome})"
+if (folderReport) {
+    println "Folders      :"
+    folderReport.each { println it }
+}
 println "Jobs found   : ${jobsToProcess.size()}"
 println "=" * 70
 
@@ -608,6 +792,10 @@ jobsToProcess.each { job ->
 
     println "\n🔍 Processing: ${job.fullName}"
 
+    // Save each job once, at the end. Without this, Jenkins saves the job every
+    // time a build wrapper or post-build step is added, so a failure partway
+    // through would leave it half-updated on disk.
+    def bulk = DRY_RUN ? null : new BulkChange(job)
     try {
         def changed = updateJob(job, DRY_RUN, SETTINGS_FILE_ID, RUN_POST_STEPS_IF)
 
@@ -615,7 +803,7 @@ jobsToProcess.each { job ->
             errorCount++
         } else if (changed) {
             if (!DRY_RUN) {
-                job.save()
+                bulk.commit()
                 println "  💾 Changes saved."
             } else {
                 println "  📝 [DRY-RUN] Changes would be applied."
@@ -629,6 +817,19 @@ jobsToProcess.each { job ->
         println "  ❌ ERROR processing '${job.fullName}': ${e.getClass().simpleName}: ${e.getMessage()}"
         e.printStackTrace()
         errorCount++
+        if (!DRY_RUN) {
+            // The edits made before the failure are still in memory: drop them.
+            bulk.abort()
+            try {
+                job.doReload()
+                println "  ↩️  Nothing saved: the job was reloaded from disk, unchanged by this run."
+            } catch (Exception reloadError) {
+                println "  ⚠️  Nothing saved, but reloading the job failed (${reloadError.getClass().simpleName}: ${reloadError.getMessage()})."
+                println "     Until Jenkins reloads it, its in-memory config may hold some of this run's edits."
+            }
+        }
+    } finally {
+        bulk?.abort()   // does nothing after commit()
     }
 }
 
