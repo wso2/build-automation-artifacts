@@ -69,6 +69,10 @@ def FOLDER_PATHS = [
 // Folders whose jobs must never be touched (prefix match on full job name)
 def EXCLUDED_FOLDERS = ["iam-cloud"]
 
+// Only enabled jobs are updated. Disabled jobs are reported and left untouched;
+// set to false to update them too.
+def SKIP_DISABLED_JOBS = true
+
 // Set to false to actually apply changes; true = report only (safe default)
 def DRY_RUN = true
 
@@ -83,6 +87,20 @@ def SETTINGS_FILE_ID = "<file_id>"
 // build is never uploaded to Nexus or published to Maven Central.
 def RUN_POST_STEPS_IF = Result.SUCCESS
 
+// Step 8: "Deploy artifacts to Maven repository" (snapshot deployment) is moved
+// to the Nexus 3 snapshots repository. A URL equal to any of
+// OLD_SNAPSHOT_REPO_URLS (a trailing "/" is ignored when matching) is set to
+// exactly NEW_SNAPSHOT_REPO_URL. Any other URL, releases ones included, is left
+// alone: releases are handled separately.
+def OLD_SNAPSHOT_REPO_URLS = [
+    "https://maven.wso2.org/nexus/content/repositories/snapshots/",   // Nexus 2
+    "http://maven.wso2.org/nexus/content/repositories/snapshots/",    // Nexus 2
+    // Wrong Nexus 3 path an earlier version of this script set; deploys to it
+    // fail with "400 Bad Request". Listed so a rerun corrects those jobs.
+    "https://maven.wso2.org/nexus/repositories/snapshots/",
+]
+def NEW_SNAPSHOT_REPO_URL = "https://maven.wso2.org/nexus/repository/snapshots/"
+
 // ============================================================
 // === HELPERS
 // ============================================================
@@ -90,6 +108,15 @@ def RUN_POST_STEPS_IF = Result.SUCCESS
 /** Returns true when a job's full name starts with any excluded prefix. */
 def isExcluded(Job job, List<String> excluded) {
     return excluded.any { job.getFullName().startsWith(it + "/") || job.getFullName() == it }
+}
+
+/** Whether a job is disabled ("Disable this project"). Job types without the setting count as enabled. */
+def isDisabledJob(job) {
+    try {
+        return job.respondsTo("isDisabled") && job.isDisabled()
+    } catch (Exception e) {
+        return false
+    }
 }
 
 /**
@@ -208,6 +235,14 @@ def collectFolderJobs(folderPaths, List allJobs, Closure isFolder) {
 }
 // --- END collectFolderJobs ---
 
+// --- BEGIN repoUrls (unit-tested on its own) ---
+/** Whether two repository URLs are the same, ignoring surrounding spaces and trailing "/". */
+def sameRepoUrl(String a, String b) {
+    def norm = { String u -> u == null ? null : u.trim().replaceAll(/\/+$/, "") }
+    return norm(a) == norm(b)
+}
+// --- END repoUrls ---
+
 // --- BEGIN addToDarguments (unit-tested on its own) ---
 /**
  * Release goals with `flag` added inside -Darguments, which the release plugin
@@ -235,11 +270,33 @@ def addToDarguments(String goals, String flag) {
 // --- END addToDarguments ---
 
 /**
+ * Set an EnvInject section's Properties Content. EnvInjectJobPropertyInfo has no
+ * setter: the content lives in the protected field propertiesContent of its
+ * superclass EnvInjectInfo, set only by the constructor. So the field is written
+ * directly, with null for empty content as the constructor stores it.
+ */
+def setEnvInjectContent(info, String content) {
+    def value = content?.trim() ? content : null
+    Class cls = info.getClass()
+    while (cls != null) {
+        try {
+            def field = cls.getDeclaredField("propertiesContent")
+            field.setAccessible(true)
+            field.set(info, value)
+            return
+        } catch (NoSuchFieldException e) {
+            cls = cls.getSuperclass()
+        }
+    }
+    throw new IllegalStateException("No propertiesContent field in ${info.getClass().name}: cannot change EnvInject Properties Content")
+}
+
+/**
  * Apply the configuration steps to a single Maven job.
  * Returns true if any change was made (or would be made in dry-run), false if
  * none was needed, or null if the job was skipped because of an error.
  */
-def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf) {
+def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf, List oldSnapshotUrls, String newSnapshotUrl) {
     def wrappers   = job.getBuildWrappersList()
     def m2Release  = wrappers.find { it instanceof M2ReleaseBuildWrapper }
 
@@ -344,8 +401,9 @@ def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf)
         if (!alreadySet) {
             println "  ➕ [3] Adding '${envLine}' to EnvInject Properties Content."
             if (!dryRun) {
-                def newContent = content ? "${content.stripTrailing()}\n${envLine}" : envLine
-                info.setPropertiesContent(newContent)
+                // replaceAll, not stripTrailing(): that needs Java 11
+                def newContent = content ? "${content.replaceAll(/\s+$/, "")}\n${envLine}" : envLine
+                setEnvInjectContent(info, newContent)
             }
             changed = true
         } else {
@@ -558,6 +616,37 @@ def updateJob(job, boolean dryRun, String settingsFileId, Result runPostStepsIf)
         println "  ⚠️  [7] This job type has no post-step run condition (${job.getClass().simpleName}) — skipped."
     }
 
+    // ------------------------------------------------------------------
+    // 8. "Deploy artifacts to Maven repository" — snapshot repository URL
+    //    from any of OLD_SNAPSHOT_REPO_URLS to NEW_SNAPSHOT_REPO_URL.
+    //
+    //    RedeployPublisher's fields are final, so the step is replaced by a
+    //    copy with the new URL and the same repository ID, unique-versions,
+    //    deploy-if-unstable and release-variable settings.
+    // ------------------------------------------------------------------
+    def publishers = job.respondsTo("getPublishersList") ? job.getPublishersList() : null
+    def deployers  = publishers ? publishers.findAll { it.getClass().name == "hudson.maven.RedeployPublisher" } : []
+    if (deployers.isEmpty()) {
+        println "  ✅ [8] No 'Deploy artifacts to Maven repository' step."
+    }
+    deployers.each { p ->
+        if (sameRepoUrl(p.url, newSnapshotUrl)) {
+            println "  ✅ [8] Snapshot repository URL already '${p.url}'."
+        } else if (oldSnapshotUrls.any { sameRepoUrl(p.url, it as String) }) {
+            def url = newSnapshotUrl.trim()
+            println "  🛠️  [8] Snapshot repository URL: '${p.url}' → '${url}' (repository ID '${p.id}' kept)."
+            if (!dryRun) {
+                publishers.replace(p, p.getClass().newInstance(p.id, url, p.uniqueVersion, p.evenIfUnstable, p.releaseEnvVar))
+            }
+            changed = true
+        } else if (p.url?.contains("/content/repositories/snapshots") || p.url?.contains("/nexus/repositories/snapshots")) {
+            // An old snapshot URL in an unexpected form (another host, port or spelling)
+            println "  ⚠️  [8] Repository URL '${p.url}' looks like an old snapshot URL but is not in OLD_SNAPSHOT_REPO_URLS — left unchanged."
+        } else {
+            println "  ✅ [8] Repository URL '${p.url}' is not a snapshot URL to move — left unchanged."
+        }
+    }
+
     return changed
 }
 
@@ -602,6 +691,7 @@ def jobLine = { job ->
     def release = hasM2Release(job)
     def marker  = release == null ? " [unsupported]" : release ? " [M2Release]" : ""
     if (isExcluded(job, EXCLUDED_FOLDERS)) marker += " [excluded]"
+    if (isDisabledJob(job)) marker += " [disabled]"
     return "  ${job.getFullName()}  (${job.getClass().simpleName})${marker}".toString()
 }
 
@@ -673,7 +763,7 @@ if (MODE == "single") {
 
     if (found.folders) {
         println "Jobs under FOLDER_PATHS (what MODE=\"folder\" would process):"
-        int total = 0, releases = 0, excluded = 0, toCheck = 0
+        int total = 0, releases = 0, excluded = 0, disabled = 0, toCheck = 0
         found.folders.each { path ->
             println ""
             if (path in found.missing) {
@@ -684,22 +774,27 @@ if (MODE == "single") {
                 def jobs = found.jobs.findAll { it.getFullName().startsWith(path + "/") }
                 def rel  = jobs.count { hasM2Release(it) }
                 def exc  = jobs.count { isExcluded(it, EXCLUDED_FOLDERS) }
-                println "📁 ${path}  — ${jobs.size()} job(s): ${rel} M2Release, ${exc} excluded"
+                def dis  = jobs.count { isDisabledJob(it) }
+                println "📁 ${path}  — ${jobs.size()} job(s): ${rel} M2Release, ${exc} excluded, ${dis} disabled"
                 if (jobs.isEmpty()) println "  ⚠️ no build jobs"
                 jobs.each { println jobLine(it) }
                 total    += jobs.size()
                 releases += rel
                 excluded += exc
-                toCheck  += jobs.count { hasM2Release(it) && !isExcluded(it, EXCLUDED_FOLDERS) }
+                disabled += dis
+                toCheck  += jobs.count {
+                    hasM2Release(it) && !isExcluded(it, EXCLUDED_FOLDERS) && !(SKIP_DISABLED_JOBS && isDisabledJob(it))
+                }
             }
         }
         println ""
-        println "Total: ${total} job(s): ${releases} M2Release, ${excluded} excluded."
+        println "Total: ${total} job(s): ${releases} M2Release, ${excluded} excluded, ${disabled} disabled."
         if (found.missing) {
             println "❌ ${found.missing.size()} path(s) in FOLDER_PATHS are not folders: MODE=\"folder\" stops until they are fixed."
             println "   Set FOLDER_PATHS = [] and run again to list every folder that holds release jobs."
         } else {
-            println "MODE=\"folder\" would update the ${toCheck} M2Release job(s) that are not excluded."
+            println "MODE=\"folder\" would update the ${toCheck} M2Release job(s) that are not excluded" +
+                    (SKIP_DISABLED_JOBS ? " or disabled." : " (disabled jobs included: SKIP_DISABLED_JOBS = false).")
         }
         return
     }
@@ -767,10 +862,17 @@ if (!settingsFileHome) {
     return
 }
 
+if (!OLD_SNAPSHOT_REPO_URLS.any { it?.toString()?.trim() } || !NEW_SNAPSHOT_REPO_URL?.trim()) {
+    println "❌ OLD_SNAPSHOT_REPO_URLS and NEW_SNAPSHOT_REPO_URL must both be set (step 8). Nothing changed."
+    return
+}
+
 println "=" * 70
 println "Mode         : ${MODE}"
 println "Dry-run      : ${DRY_RUN}"
+println "Disabled jobs: ${SKIP_DISABLED_JOBS ? 'skipped' : 'updated too (SKIP_DISABLED_JOBS = false)'}"
 println "Settings file: ${SETTINGS_FILE_ID} (${settingsFileHome})"
+println "Snapshot URL : ${OLD_SNAPSHOT_REPO_URLS.join(', ')} → ${NEW_SNAPSHOT_REPO_URL}"
 if (folderReport) {
     println "Folders      :"
     folderReport.each { println it }
@@ -778,15 +880,20 @@ if (folderReport) {
 println "Jobs found   : ${jobsToProcess.size()}"
 println "=" * 70
 
-int updatedCount = 0
-int skippedCount = 0
-
-int errorCount = 0
+int updatedCount  = 0
+int skippedCount  = 0
+int disabledCount = 0
+int errorCount    = 0
 
 jobsToProcess.each { job ->
     if (isExcluded(job, EXCLUDED_FOLDERS)) {
         println "\n🚫 Skipping excluded job: ${job.fullName}"
         skippedCount++
+        return
+    }
+    if (SKIP_DISABLED_JOBS && isDisabledJob(job)) {
+        println "\n⏸️  Skipping disabled job: ${job.fullName}"
+        disabledCount++
         return
     }
 
@@ -797,7 +904,7 @@ jobsToProcess.each { job ->
     // through would leave it half-updated on disk.
     def bulk = DRY_RUN ? null : new BulkChange(job)
     try {
-        def changed = updateJob(job, DRY_RUN, SETTINGS_FILE_ID, RUN_POST_STEPS_IF)
+        def changed = updateJob(job, DRY_RUN, SETTINGS_FILE_ID, RUN_POST_STEPS_IF, OLD_SNAPSHOT_REPO_URLS, NEW_SNAPSHOT_REPO_URL)
 
         if (changed == null) {
             errorCount++
@@ -834,7 +941,7 @@ jobsToProcess.each { job ->
 }
 
 println "\n" + "=" * 70
-println "Summary: ${updatedCount} job(s) updated, ${skippedCount} skipped, ${errorCount} error(s)."
+println "Summary: ${updatedCount} job(s) updated, ${skippedCount} skipped, ${disabledCount} disabled (not touched), ${errorCount} error(s)."
 if (errorCount > 0) {
     println "⚠️  ${errorCount} job(s) failed — see ❌ lines above for details."
 }

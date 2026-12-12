@@ -4,7 +4,7 @@ A Jenkins Script Console Groovy script that **bulk-updates existing Maven Build 
 
 ## What It Does
 
-For each qualifying job (those that already have an `M2ReleaseBuildWrapper`), the script applies up to **8 configuration changes**:
+For each qualifying job (an enabled job that already has an `M2ReleaseBuildWrapper`), the script applies up to **9 configuration changes**:
 
 | Step | Change | Details |
 |---|---|---|
@@ -15,6 +15,7 @@ For each qualifying job (those that already have an `M2ReleaseBuildWrapper`), th
 | 4b | **Nexus 3 Upload flag** | Enables the "Use Nexus3 Upload" boolean flag on the `M2ReleaseBuildWrapper` via reflection |
 | 5 & 6 | **Post-build Steps** | Adds a Nexus upload step (`nexus-sh`) and `maven-central-sh` as `ScriptBuildStep` post-build steps, Nexus first, if not already present. An existing `nexus-sh-mi` step counts as the Nexus upload step, so MI jobs do not get a second one. A job with more than one Nexus upload step gets a warning |
 | 7 | **Post-step run condition** | Sets the job's post-build steps to `RUN_POST_STEPS_IF` (default: **Run only if build succeeds**). Maven jobs default to running them regardless of the build result, which uploads and publishes a release whose build failed |
+| 8 | **Snapshot repository URL** | In **Deploy artifacts to Maven repository**, changes a repository URL in `OLD_SNAPSHOT_REPO_URLS` to exactly `NEW_SNAPSHOT_REPO_URL`, the Nexus 3 snapshots repository `https://maven.wso2.org/nexus/repository/snapshots/`. The old URLs are the Nexus 2 snapshots URL (over `https://` or `http://`) and `https://maven.wso2.org/nexus/repositories/snapshots/`, a wrong path an earlier version of the script set (deploys to it fail with `400 Bad Request`), so a rerun corrects those jobs. A trailing `/` is ignored when matching. The repository ID and other settings are kept. Other URLs, such as `releases` ones (handled separately), are left alone |
 
 Each change is idempotent — already-configured jobs are left unchanged and logged as skipped.
 
@@ -33,9 +34,16 @@ def MODE             = "single"                          // "single" | "folder" 
 def SINGLE_JOB_NAME  = "test-jobs/maven-tester-support"  // full job path for single mode
 def FOLDER_PATHS     = ["my-folder", "other-folder/sub"] // Jenkins folder paths for folder and list modes
 def EXCLUDED_FOLDERS = ["iam-cloud"]                     // folders whose jobs must never be touched
+def SKIP_DISABLED_JOBS = true                            // only enabled jobs are updated
 def DRY_RUN          = true                              // true = report only, false = apply changes
 def SETTINGS_FILE_ID = "<file_id>"                       // ID of the managed Maven settings.xml (required)
 def RUN_POST_STEPS_IF = Result.SUCCESS                   // when post-build steps run (step 7)
+def OLD_SNAPSHOT_REPO_URLS = [                            // step 8: from
+    "https://maven.wso2.org/nexus/content/repositories/snapshots/",
+    "http://maven.wso2.org/nexus/content/repositories/snapshots/",
+    "https://maven.wso2.org/nexus/repositories/snapshots/",      // wrong path set by an earlier version
+]
+def NEW_SNAPSHOT_REPO_URL = "https://maven.wso2.org/nexus/repository/snapshots/"   // step 8: to
 ```
 
 `SETTINGS_FILE_ID` must be replaced with the ID of the managed Maven settings.xml that `maven-central.sh` uses. It is shown under **Manage Jenkins → Managed files**, or on a folder's **Config Files** page.
@@ -78,5 +86,63 @@ Set `DRY_RUN = true` to preview all changes that _would_ be made without writing
 ## Notes
 
 - Jobs under `EXCLUDED_FOLDERS` are skipped by prefix match on the full job name.
+- Disabled jobs are skipped and left untouched, and counted separately in the summary. List mode marks them `[disabled]` and leaves them out of the "would update" count. Set `SKIP_DISABLED_JOBS = false` to update them too.
 - With `DRY_RUN = false`, each job's changes are saved together, once, after all steps succeed. If a step fails, nothing is saved for that job and it is reloaded from disk, so a job is never left half-updated. Fix the cause and re-run; jobs that are already done show ✅ and are not changed.
 - The summary counts skipped jobs (no change needed, excluded, or not an M2 Release job) and errors (including jobs that cannot see the settings file) separately.
+
+## Reverting
+
+`revert-build-jobs.groovy` undoes the changes this script makes. Run it from the Script Console the same way.
+
+Jenkins keeps no earlier copy of a job's configuration unless the [Job Config History](https://plugins.jenkins.io/jobConfigHistory/) plugin is installed. So the revert script can't restore each job's exact previous state. Instead, it removes exactly what `update-build-jobs.groovy` adds. A setting that matches is removed even if someone configured it by hand before the update ran, so review the dry run first. If Job Config History is installed, restoring a job's earlier version from it is exact and is the better option for individual jobs.
+
+### What it reverts
+
+| Step | Revert |
+|---|---|
+| 1 | Removes the `maven-central-token` binding (`CENTRAL_TOKEN_USERNAME` / `CENTRAL_TOKEN_PASSWORD`). Other bindings are kept; a credentials section left empty is removed |
+| 2 | Removes every file bound to `CENTRAL_SETTINGS_XML`, including `<file_id>` placeholder bindings. Other managed files are kept; a config files section left empty is removed |
+| 3 | Removes `CENTRAL_PUBLISHING_TYPE=USER_MANAGED` from the EnvInject properties. Any other `CENTRAL_PUBLISHING_TYPE` value was set by hand, so it is reported and kept. An EnvInject section left empty is removed |
+| 4 | Removes `-Dmaven.deploy.skip=true` from the release goals' `-Darguments`, and removes the whole `-Darguments="..."` if nothing else is in it. Also removes the flag where earlier versions of step 4 put it, after an unquoted `-Darguments` value. `$` references in the goals are kept |
+| 4b | Turns **Use Nexus3 Upload** back off |
+| 5 | Removes the `nexus-sh` post-build step. `nexus-sh-mi` is never touched |
+| 6 | Removes the `maven-central-sh` post-build step |
+| 7 | Changes **Run only if build succeeds** back to `RESTORE_RUN_POST_STEPS_IF` (default: **Run regardless of build result**, the Maven job default). Jobs set to anything else are left alone |
+| 8 | Changes a **Deploy artifacts to Maven repository** URL in `NEW_SNAPSHOT_REPO_URLS` (`https://maven.wso2.org/nexus/repository/snapshots/`, and the wrong `https://maven.wso2.org/nexus/repositories/snapshots/` an earlier update set; trailing `/` ignored) back to exactly `OLD_SNAPSHOT_REPO_URL`, `https://maven.wso2.org/nexus/content/repositories/snapshots/`, so jobs that had the `http://` form come back as `https://`. The repository ID and other settings are kept. Any other URL is left alone |
+
+### Configuration
+
+```groovy
+def MODE                = "folder"         // "single" | "folder" | "all"
+def SINGLE_JOB_NAME     = "my-folder/my-job"
+def FOLDER_PATHS        = ["my-folder", "other-folder/sub"]
+def EXCLUDED_FOLDERS    = ["iam-cloud"]    // never touched, in every mode
+def SKIP_DISABLED_JOBS  = false            // false = disabled jobs are reverted too
+def SHOW_UNCHANGED_JOBS = false            // false = print only jobs with something to revert
+def DRY_RUN             = true
+def REVERT_STEPS        = ["1", "2", "3", "4", "4b", "5", "6", "7", "8"]
+def RESTORE_RUN_POST_STEPS_IF = Result.FAILURE
+def OLD_SNAPSHOT_REPO_URL = "https://maven.wso2.org/nexus/content/repositories/snapshots/"   // what step 8 restores
+def NEW_SNAPSHOT_REPO_URLS = [                                                            // what step 8 reverts
+    "https://maven.wso2.org/nexus/repository/snapshots/",
+    "https://maven.wso2.org/nexus/repositories/snapshots/",
+]
+```
+
+| Mode | Behaviour |
+|---|---|
+| `single` | Reverts the job `SINGLE_JOB_NAME` |
+| `folder` | Reverts the M2Release jobs under each folder in `FOLDER_PATHS`. Stops before changing anything if a path is not a folder |
+| `all` | Checks every M2Release job in Jenkins and reverts the ones that have any of these changes |
+
+Disabled jobs are reverted too by default, because the update may have changed a job before it was disabled. A reverted job stays disabled. With `SKIP_DISABLED_JOBS = true`, disabled jobs are left alone, and any that still have changes to revert are listed.
+
+To keep some changes, remove their steps from `REVERT_STEPS`. For example, drop `"7"` to keep post-build steps from running after failed builds.
+
+The revert script uses the same safety measures as the update:
+
+- It defaults to `DRY_RUN = true`.
+- Each job is saved once, after every step succeeds. A job that fails partway is reloaded from disk and left unchanged.
+- Running it again changes nothing.
+
+The summary shows how many jobs were (or would be) reverted in each top-level folder.
